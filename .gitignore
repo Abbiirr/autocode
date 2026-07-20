@@ -1,3 +1,7 @@
 /target
 .playwright-mcp/
 .auto/
+
+temp-research/
+
+.planflow/
