@@ -1,0 +1,25 @@
+{
+  "_note": "Bundled fallback for model.catalog (design wave-e/02). `match` is a case-insensitive substring of the model id; the FIRST matching row wins, so keep specific patterns above general ones. Only context_window is bundled — it is a stable model property. Prices are deliberately omitted: they drift, and the live gateway probe (/model/info) supplies real per-token cost. An id matching no row here AND absent from the gateway probe gets NO metadata fields (honest omission, VC-AC-17), never a guessed number.",
+  "models": [
+    { "match": "gpt-4o", "context_window": 128000 },
+    { "match": "gpt-4.1", "context_window": 1000000 },
+    { "match": "gpt-4-turbo", "context_window": 128000 },
+    { "match": "gpt-4", "context_window": 8192 },
+    { "match": "gpt-3.5", "context_window": 16385 },
+    { "match": "o1", "context_window": 200000 },
+    { "match": "o3", "context_window": 200000 },
+    { "match": "o4", "context_window": 200000 },
+    { "match": "claude-3-5", "context_window": 200000 },
+    { "match": "claude-3-7", "context_window": 200000 },
+    { "match": "claude-sonnet-4", "context_window": 200000 },
+    { "match": "claude-opus-4", "context_window": 200000 },
+    { "match": "claude-3", "context_window": 200000 },
+    { "match": "claude-2", "context_window": 100000 },
+    { "match": "claude", "context_window": 200000 },
+    { "match": "gemini-1.5-pro", "context_window": 2000000 },
+    { "match": "gemini-1.5-flash", "context_window": 1000000 },
+    { "match": "gemini-2", "context_window": 1000000 },
+    { "match": "mixtral", "context_window": 32000 },
+    { "match": "mistral-large", "context_window": 128000 }
+  ]
+}

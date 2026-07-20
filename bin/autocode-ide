@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The IDE moved to its own project: ../autocode-ide. This stub forwards so existing
+# muscle memory and tooling defaults (e.g. coding-benchmarks bin/bench) keep working.
+exec "$(cd "$(dirname "$0")/../.." && pwd)/autocode-ide/bin/autocode-ide" "$@"

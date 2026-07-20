@@ -1,0 +1,84 @@
+# autocode — the audited extension claim sheet (SPEC-05).
+# Every tool's effects are DECLARED here; the kernel's emission gate refuses any runtime
+# effect not covered by these declarations (VC-AC-2). This is a claim sheet the kernel policy
+# compiler audits — autocode declares, the kernel decides. Never a grant list.
+
+[extension]
+name = "autocode"
+publisher = "autocode"
+version = "0.1.0"
+abi = ">=1.0, <2.0"
+
+# ---- read surface (L1 deterministic, 0-token, read-only) ----
+[[tools]]
+id = "list_files"
+effect = "fs.read"
+risk = "read-only"
+requires = ["fs.read:{workspace}/**"]
+
+[[tools]]
+id = "read_file"
+effect = "fs.read"
+risk = "read-only"
+requires = ["fs.read:{workspace}/**"]
+
+[[tools]]
+id = "grep"
+effect = "fs.read"
+risk = "read-only"
+requires = ["fs.read:{workspace}/**"]
+
+# ---- edit pipeline (proposer → compiler → staged write) ----
+[[tools]]
+id = "edit_file"
+effect = "fs.write"
+risk = "workspace-write"
+requires = ["fs.read:{workspace}/**", "fs.write:{workspace}/**"]
+
+[[tools]]
+id = "write_file"
+effect = "fs.write"
+risk = "workspace-write"
+requires = ["fs.write:{workspace}/**"]
+
+# ---- plan surface (pure — no effect class; the value is the tool_call event itself) ----
+# propose_plan publishes the model's task-plan checklist as a typed tool_call on the session
+# chain. It touches nothing: no fs, no process, no network — no effect is declared, so the
+# kernel emission gate would refuse any it tried to emit. When the spec-amend TaskPlan kernel
+# event lands (docs/plans/wave-e/01), this tool retires in favor of the canonical event.
+[[tools]]
+id = "propose_plan"
+pure = true
+
+# ---- command / verify surface (sandboxed process spawn) ----
+[[tools]]
+id = "run_command"
+effect = "process.spawn"
+risk = "workspace-write"
+
+[[tools]]
+id = "bash"
+effect = "process.spawn"
+risk = "workspace-write"
+
+# ---- the three autocode-owned grammars (kernel only knows the Compiler trait; P1) ----
+[[compilers]]
+id = "edit-cr"
+grammar = "autocode.edit.v1"
+
+[[compilers]]
+id = "command-plan"
+grammar = "autocode.command.v1"
+
+# ---- recommended policy snippets (surfaced at install as a diff, never auto-applied) ----
+[[policy.recommend]]
+allow = "process.spawn:python3"
+tier = "read-only"
+
+[[policy.recommend]]
+allow = "process.spawn:pytest"
+tier = "read-only"
+
+[[policy.recommend]]
+allow = "process.spawn:cargo"
+tier = "workspace-write"

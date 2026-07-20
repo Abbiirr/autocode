@@ -1,0 +1,49 @@
+[package]
+name = "autocode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+description = "autocode — a coding harness built on the auto kernel (extension, zero kernel changes)"
+
+[[bin]]
+name = "autocode"
+path = "src/main.rs"
+
+# Kernel public surface only. NOTE: no `auto-core` here — VC-AC-1 (autocode has no
+# dependency path into the engine crate). autocode composes the kernel primitives itself.
+[dependencies]
+auto-events = { path = "../auto-harness/crates/auto-events" }
+auto-effect = { path = "../auto-harness/crates/auto-effect" }
+auto-session = { path = "../auto-harness/crates/auto-session" }
+auto-policy = { path = "../auto-harness/crates/auto-policy" }
+auto-context = { path = "../auto-harness/crates/auto-context" }
+auto-provider = { path = "../auto-harness/crates/auto-provider" }
+auto-tool = { path = "../auto-harness/crates/auto-tool" }
+auto-ext = { path = "../auto-harness/crates/auto-ext" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+toml = "0.9"
+ulid = { version = "1", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "io-std"] }
+auto-mcp = { path = "../auto-harness/crates/auto-mcp" }
+futures = "0.3"
+anyhow = "1"
+async-trait = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs"] }
+# Outbound WS client for the agentd bridge (agent.* proxy). Already in the tree via axum;
+# pinned to the same 0.29 line. Default features only — loopback ws://, no TLS.
+tokio-tungstenite = "0.29"
+# attachment.save (composer paste): decodes the client-supplied base64 payload before the
+# workspace-confined write.
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
