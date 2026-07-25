@@ -105,14 +105,27 @@ pub fn plan_and_emit(
         f.source = FragmentSource::Memory;
         g.add(f);
     }
-    // Repo map: SemiStable, elastic — high value, evictable under extreme pressure but not pinned.
+    // Repo map: SemiStable, high value, and — per the B5 policy (system/task/plan/repo-map
+    // pinned, only tool observations are evictable) — pinned: it must never be evicted.
     let mut rm = Fragment::volatile("repo_map", repo_map, None);
     rm.cache_stability = auto_context::CacheStability::SemiStable;
     rm.priority = auto_context::Priority::High;
+    rm.eviction = auto_context::Eviction::Pin;
     g.add(rm);
-    g.add(Fragment::volatile("task", task, None));
+    // The task/instruction is likewise pinned (never evicted).
+    let mut tf = Fragment::volatile("task", task, None);
+    tf.eviction = auto_context::Eviction::Pin;
+    g.add(tf);
+    // Tool-observation fragments are the only evictable class. Ids encode REVERSE
+    // chronological order (newest ⇒ lexicographically smallest, zero-padded so string sort
+    // matches numeric order): the Assembler fills its volatile suffix in ascending
+    // (priority, id) order and evicts whatever doesn't fit, so this ordering makes it keep
+    // the newest observations and evict the oldest first once over budget — without any
+    // change to the Assembler itself (B5: apply the existing policy, don't invent one).
+    let n = observations.len();
     for (i, obs) in observations.iter().enumerate() {
-        g.add(Fragment::volatile(&format!("obs{i}"), obs, None));
+        let age_rank = n - 1 - i; // 0 = newest observation
+        g.add(Fragment::volatile(&format!("obs{age_rank:06}"), obs, None));
     }
     let (_prompt, plan) = assembler.assemble(&g);
     let _ = session.append(Event::ContextPlan(plan.clone()), &EmitCtx::turn(turn_id));

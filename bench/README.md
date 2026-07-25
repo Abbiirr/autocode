@@ -5,7 +5,7 @@ DriveBench repo: `~/projects/ai/harnesses/coding-benchmarks/`.
 
 | Was here | Now at |
 |---|---|
-| `bench/native-lane/`, `bench/sdk-lane/` | still HERE (referenced by live runs; cutover to `coding-benchmarks/bench/` pending) |
+| `bench/native-lane/`, `bench/sdk-lane/` | `coding-benchmarks/bench/` (cutover done 2026-07-21; lanes.toml updated) |
 | `bench/native-lane-logs/` | `coding-benchmarks/bench/native-lane-logs/` |
 | `bench/NATIVE-FAILURE-ANALYSIS.md`, `SWEEP-PLAN.md`, `sweep-monitor.sh`, `agent-bridge/` | `coding-benchmarks/bench/` |
 | `ide-bench-evidence/` | `coding-benchmarks/artifacts/ide-bench-evidence/` |

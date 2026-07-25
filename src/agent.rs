@@ -5,15 +5,15 @@
 //! is a kernel `Event` on the hash-chained log; every effect is banded by the kernel policy
 //! and run in the kernel sandbox.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use auto_context::Assembler;
 use auto_events::event::{
-    ChunkDelta, Event, FinishReason, InputRef, ProviderId, RetryClass, Role as EventRole,
-    RouteReason, ToolId, ToolOutcomeRef, Usage,
+    ChunkDelta, ContextPlan, Event, FinishReason, FragmentId, InputRef, ProviderId, RetryClass,
+    Role as EventRole, RouteReason, ToolId, ToolOutcomeRef, Usage,
 };
 use auto_events::{EmitCtx, Hash, new_ulid};
 use auto_policy::sandbox::SandboxAdapter;
@@ -648,7 +648,15 @@ impl Agent {
             task.to_string()
         };
         let mut msgs = vec![Msg::System(self.system_prompt.clone()), Msg::User(user0)];
+        // Fed to the context Assembler each round (`context::plan_and_emit`) as the evictable
+        // tool-observation fragments — exactly the bytes in the matching `msgs[.]` `Msg::Tool`
+        // entry, so the Assembler's budget accounting matches what the request actually spends.
         let mut observations: Vec<String> = Vec::new();
+        // Parallel to `observations`: the join key back to `msgs` (B5 — see `apply_evictions`).
+        let mut tool_obs: Vec<ToolObsMeta> = Vec::new();
+        // Which `msgs` indices have already been stubbed by a prior round's eviction decision
+        // (idempotent — never re-stub, never "un-evict").
+        let mut evicted_idx: HashSet<usize> = HashSet::new();
         // Honest verify evidence for `report.verified` (FM-5 follow-up): true once ANY
         // run_command/bash tool call in this run comes back with a non-error (exit 0) outcome.
         // Never inferred from the model's claim — only from the real `ToolResult`.
@@ -684,7 +692,7 @@ impl Agent {
         while round < self.max_rounds {
             round += 1;
             if self.use_context {
-                context::plan_and_emit(
+                let plan = context::plan_and_emit(
                     &self.session,
                     &mut self.assembler,
                     turn_id,
@@ -693,6 +701,15 @@ impl Agent {
                     &self.repo_map,
                     task,
                     &observations,
+                );
+                // B5: apply the Assembler's eviction decisions to the real request array —
+                // previously ContextPlan was logging-only and `msgs` grew unboundedly.
+                apply_evictions(
+                    &plan,
+                    &tool_obs,
+                    observations.len(),
+                    &mut msgs,
+                    &mut evicted_idx,
                 );
             }
 
@@ -840,10 +857,11 @@ impl Agent {
                                 },
                                 &tctx,
                             );
+                            // Not pushed to `observations`: this reminder has no backing
+                            // `Msg::Tool` entry (it lives only as the `Msg::User` above), so it
+                            // isn't an eviction candidate — `observations` stays 1:1 with
+                            // `tool_obs` (see `apply_evictions`).
                             msgs.push(Msg::User(prompts::APPLY_NUDGE.to_string()));
-                            observations.push(
-                                "apply-gate: analysis is not application — apply the fix".into(),
-                            );
                             continue;
                         }
                         FinishGate::NudgeVerify => {
@@ -855,9 +873,9 @@ impl Agent {
                                 },
                                 &tctx,
                             );
+                            // Same reasoning as the apply-gate branch above: no backing
+                            // `Msg::Tool`, so not an eviction candidate.
                             msgs.push(Msg::User(prompts::VERIFY_NUDGE.to_string()));
-                            observations
-                                .push("verify-gate: run the tests to verify your change".into());
                             continue;
                         }
                         FinishGate::Finish => {}
@@ -871,7 +889,7 @@ impl Agent {
             // Cluster 2: repair batched/concatenated tool-call names (e.g. read_fileread_file…)
             // BEFORE dispatch — split recoverable ones into clean individual calls so the model is
             // never blinded by a null-param read.
-            let tcs = self.expand_batched_calls(res.tool_calls.clone());
+            let tcs = self.expand_batched_calls(res.tool_calls.clone(), turn_id);
             msgs.push(Msg::Assistant {
                 text: res.text,
                 tool_calls: tcs.clone(),
@@ -900,7 +918,27 @@ impl Agent {
                 // Snapshot the pre-edit content BEFORE dispatch so an honest diff-stat can be taken
                 // against the tool's post-write state (the tool updates the shared work set).
                 let before = self.edit_target_snapshot(&tc.name, &args);
-                let (text, is_error, outcome) = self.dispatch(tc, turn_id).await;
+                let (mut text, is_error, outcome) = self.dispatch(tc, turn_id).await;
+                // B4: fire the declared-but-previously-unfired post_tool_call hooks, and after
+                // a successful edit/write run a fast syntax check (Python to start — the
+                // dominant task language) and append the result so the model gets immediate
+                // compile feedback without spending a separate run_command turn. The ACI lever
+                // (arxiv 2405.15793): observation tokens dominate ReAct spend, and a syntax
+                // error caught in-round is a turn saved.
+                if matches!(tc.name.as_str(), "edit_file" | "write_file") && !is_error {
+                    crate::hooks::fire(
+                        &self.hooks,
+                        "post_tool_call",
+                        &self.session,
+                        &self.policy,
+                        self.sandbox.as_ref(),
+                        &self.workspace,
+                        turn_id,
+                    );
+                    if let Some(note) = self.post_edit_syntax_check(&tc.arguments) {
+                        text.push_str(&note);
+                    }
+                }
                 if matches!(tc.name.as_str(), "run_command" | "bash") && !is_error {
                     successful_command = true;
                     if !self.verify_commands.is_empty() {
@@ -949,7 +987,17 @@ impl Agent {
                     &tctx,
                 );
                 let fed = truncate(&text, 6000);
-                observations.push(format!("{}: {}", tc.name, first_line(&fed)));
+                // Record the join key BEFORE pushing, so `msg_idx` is exactly where the
+                // `Msg::Tool` below lands — the mapping `apply_evictions` uses to turn the
+                // Assembler's fragment-level decision back into a real message to stub (B5).
+                tool_obs.push(ToolObsMeta {
+                    msg_idx: msgs.len(),
+                    tool_name: tc.name.clone(),
+                    len: fed.len(),
+                });
+                // Fed to the Assembler as the fragment content — identical bytes to what's
+                // actually sent in `msgs`, so its budget accounting reflects the real request.
+                observations.push(fed.clone());
                 msgs.push(Msg::Tool {
                     call_id: tc.id.clone(),
                     content: fed,
@@ -995,27 +1043,49 @@ impl Agent {
         self.specs.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// Cluster 2: expand a batched/concatenated tool call (`read_fileread_file…`) into clean
-    /// individual calls when the concatenated arguments recover as N sequential JSON objects.
-    /// Unrecoverable mangled calls are left untouched — [`Agent::dispatch`] then surfaces the
-    /// structured, retryable hint instead of a silent null-param failure. Normal calls pass through.
-    fn expand_batched_calls(&self, tcs: Vec<GwToolCall>) -> Vec<GwToolCall> {
+    /// Cluster 2: expand a batched/concatenated tool call (`read_fileread_file…` or the
+    /// heterogeneous `read_fileedit_file`) into clean individual calls when the concatenated
+    /// arguments recover as N sequential JSON objects. Unrecoverable mangled calls are left
+    /// untouched — [`Agent::dispatch`] then surfaces the structured, retryable hint instead of
+    /// a silent null-param failure. Normal calls pass through.
+    fn expand_batched_calls(&self, tcs: Vec<GwToolCall>, turn_id: Ulid) -> Vec<GwToolCall> {
         let known = self.known_tool_names();
         let mut out = Vec::with_capacity(tcs.len());
         for tc in tcs {
-            if let Some((base, _k)) = tools::detect_repeated_tool(&tc.name, &known) {
-                let parts = tools::split_concatenated_args(&tc.arguments);
-                if !parts.is_empty() {
-                    for (i, arguments) in parts.into_iter().enumerate() {
-                        out.push(GwToolCall {
-                            id: format!("{}_{i}", tc.id),
-                            name: base.clone(),
-                            arguments,
-                        });
+            if let Some(names) = tools::detect_concatenated_tools(&tc.name, &known) {
+                let k = names.len();
+                // B3/Fix3: require a CLEAN full split — strict parse (no trailing garbage) AND
+                // part count exactly matching the recovered name count. A partial split
+                // previously silently dropped the model's remaining calls (take_while truncated
+                // on first error); now it falls through to dispatch, which returns the hint.
+                if let Some(parts) = tools::split_concatenated_args(&tc.arguments) {
+                    if parts.len() == k {
+                        // B3/Fix4: emit a distinct observability event so a successful split is
+                        // visible in the event log (resolves the "repair vs upstream fix"
+                        // ambiguity permanently — countable via the `batched_call_split:` prefix).
+                        let _ = self.session.append(
+                            Event::RetryClassified {
+                                class: RetryClass::ModelFault,
+                                detail: format!(
+                                    "batched_call_split: recovered {k} calls ({}) from \
+                                     concatenated name `{}`",
+                                    names.join("+"),
+                                    tc.name
+                                ),
+                            },
+                            &EmitCtx::turn(turn_id),
+                        );
+                        for (i, (name, arguments)) in names.into_iter().zip(parts).enumerate() {
+                            out.push(GwToolCall {
+                                id: format!("{}_{i}", tc.id),
+                                name,
+                                arguments,
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                // Unrecoverable — fall through and keep the original so dispatch returns the hint.
+                // Unrecoverable — keep the original so dispatch returns the structured hint.
             }
             out.push(tc);
         }
@@ -1024,10 +1094,28 @@ impl Agent {
 
     async fn dispatch(&self, tc: &GwToolCall, turn_id: Ulid) -> (String, bool, Option<ToolOutcome>) {
         let Some(tool) = self.tools.iter().find(|t| t.id().0 == tc.name).cloned() else {
-            // Cluster 2: a concatenated batch that could not be split reaches here — reject it with
-            // a structured, retryable instruction rather than an opaque "unknown tool".
-            if let Some((base, k)) = tools::detect_repeated_tool(&tc.name, &self.known_tool_names()) {
-                return (tools::batched_call_hint(&tc.name, &base, k), true, None);
+            // Cluster 2 / B3 Fix 2+6: a concatenated batch reaches here because its arguments
+            // could not be cleanly recovered. Reject with a structured, retryable instruction
+            // rather than an opaque "unknown tool". detect_concatenated_tools covers both the
+            // homogeneous self-repeat and heterogeneous shapes (read_fileedit_file).
+            let known = self.known_tool_names();
+            if let Some(parts) = tools::detect_concatenated_tools(&tc.name, &known) {
+                return (tools::concatenated_call_hint(&tc.name, &parts), true, None);
+            }
+            // Fix 6: even when the name does not partition cleanly, ≥2 known tool names embedded
+            // in it is a strong signal the model tried to fuse parallel calls — still hint so it
+            // retries each separately instead of seeing an opaque "unknown tool".
+            let embedded = known.iter().filter(|&&k| tc.name.contains(k)).count();
+            if embedded >= 2 {
+                return (
+                    format!(
+                        "tool-call rejected: `{}` looks like multiple tool calls concatenated \
+                         into one. Issue each as a SEPARATE tool call, one per response.",
+                        tc.name
+                    ),
+                    true,
+                    None,
+                );
             }
             return (format!("unknown tool: {}", tc.name), true, None);
         };
@@ -1046,6 +1134,51 @@ impl Agent {
             Ok(o) => (render_outcome(&o), o.is_error, Some(o)),
             Err(e) => (format!("tool error: {e}"), true, None),
         }
+    }
+
+    /// B4: after a successful edit_file/write_file, run a fast syntax check on the edited file
+    /// when the language is supported (Python to start — the dominant task language) and return
+    /// a short note to append to the tool observation. `None` (no note) when the file isn't
+    /// checkable, python3 is absent, or the check itself fails — never breaks the turn. Uses
+    /// `compile()` over the file content (pure parse, no .pyc writes) through the same sandbox
+    /// every other process spawn goes through, so it inherits the existing 25s wall guard.
+    fn post_edit_syntax_check(&self, arguments: &str) -> Option<String> {
+        let args: Value = serde_json::from_str(arguments).ok()?;
+        let path = args.get("path").and_then(Value::as_str)?;
+        if !path.ends_with(".py") {
+            return None;
+        }
+        let abs = tools::resolve_in_workspace(&self.workspace, path).ok()?;
+        let mut req = auto_effect::request(
+            auto_effect::EffectClass::ProcessSpawn,
+            auto_effect::RiskTier::WorkspaceWrite,
+            auto_effect::EffectTarget::None,
+            new_ulid(),
+        );
+        // `compile()` parses without importing — no side effects, no .pyc. The path travels as
+        // argv[1] (never string-interpolated), so unusual characters can't break the snippet.
+        req.params = json!({
+            "program": "python3",
+            "args": [
+                "-c",
+                "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')",
+                abs.to_string_lossy()
+            ]
+        });
+        let res = crate::exec::execute_effect(&req, self.sandbox.as_ref(), &self.workspace).ok()?;
+        let exit = res.get("exit").and_then(Value::as_i64).unwrap_or(-1);
+        if exit == 0 {
+            return Some("\n\n[syntax check: ok]".to_string());
+        }
+        // Keep the diagnostic short — the SyntaxError line + a couple of traceback frames.
+        let stderr = res
+            .get("stderr")
+            .and_then(Value::as_str)
+            .unwrap_or("(no stderr)");
+        let note = stderr.lines().take(6).collect::<Vec<_>>().join("\n");
+        Some(format!(
+            "\n\n[syntax check FAILED — fix this before continuing]\n{note}"
+        ))
     }
 
     /// The current shared-work content of an `edit_file`/`write_file` target, captured before the
@@ -1235,13 +1368,61 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").chars().take(120).collect()
+/// Join key from an `observations[i]` fragment (fed to the Assembler) back to the real
+/// request array (B5). Recorded at the exact point a tool observation is pushed, so
+/// `msgs[msg_idx]` is always the `Msg::Tool` this metadata describes.
+struct ToolObsMeta {
+    msg_idx: usize,
+    tool_name: String,
+    len: usize,
+}
+
+/// Apply the Assembler's per-round eviction decisions to the live `msgs` history — the whole
+/// of B5. `context::plan_and_emit` scores tool-observation fragments and reports which ones
+/// don't fit the budget (`plan.evicted`), keyed by ids of the form `"obs{age_rank:06}"` where
+/// `age_rank` counts back from the newest observation (see `context::plan_and_emit`). This
+/// turns each evicted id back into a chronological index (`obs_count - 1 - age_rank`), looks up
+/// the `msgs` index it corresponds to via `tool_obs`, and replaces that message's content with
+/// an honest stub — the call still shows in history, nothing is fabricated or silently
+/// dropped. Idempotent via `evicted_idx`: a message stubbed in an earlier round is never
+/// touched again (and never "un-evicted" just because it fell out of a later round's decision
+/// set), and pinned/non-tool messages are never candidates because only real tool observations
+/// ever appear in `tool_obs`.
+fn apply_evictions(
+    plan: &ContextPlan,
+    tool_obs: &[ToolObsMeta],
+    obs_count: usize,
+    msgs: &mut [Msg],
+    evicted_idx: &mut HashSet<usize>,
+) {
+    for (FragmentId(id), _reason) in &plan.evicted {
+        let Some(rank_str) = id.strip_prefix("obs") else {
+            continue;
+        };
+        let Ok(age_rank) = rank_str.parse::<usize>() else {
+            continue;
+        };
+        if age_rank >= obs_count {
+            continue;
+        }
+        let i = obs_count - 1 - age_rank;
+        let Some(meta) = tool_obs.get(i) else {
+            continue;
+        };
+        if !evicted_idx.insert(meta.msg_idx) {
+            continue; // already stubbed in an earlier round
+        }
+        if let Some(Msg::Tool { content, .. }) = msgs.get_mut(meta.msg_idx) {
+            *content = format!("[evicted: {} output, {} bytes]", meta.tool_name, meta.len);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use auto_events::event::ConfigVersionId;
+    use auto_session::SessionStore;
     use auto_tool::Block;
 
     #[test]
@@ -1510,5 +1691,172 @@ mod tests {
         assert!(!should_fallback_from_route("coding", "bench_large", "coding", false));
         // A no-op route (base already equals the route target) has nothing to fall back to.
         assert!(!should_fallback_from_route("bench_large", "bench_large", "bench_large", false));
+    }
+
+    /// A throwaway file-backed session for context-plan tests (B5) — no network, mirrors the
+    /// fixture pattern already used by `hooks.rs`/`sessions.rs` tests.
+    fn test_session() -> Session {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        store.create(None, ConfigVersionId(Hash::ZERO)).unwrap()
+    }
+
+    /// The real per-message byte cost this run's request would spend — mirrors what the
+    /// gateway actually serializes, so a shrinking sum here means the request itself shrank.
+    fn msgs_len(msgs: &[Msg]) -> usize {
+        msgs.iter()
+            .map(|m| match m {
+                Msg::System(s) | Msg::User(s) => s.len(),
+                Msg::Assistant { text, .. } => text.len(),
+                Msg::Tool { content, .. } => content.len(),
+            })
+            .sum()
+    }
+
+    /// (a) B5 ACCEPTANCE: a long synthetic session's assembled request size plateaus instead of
+    /// growing linearly. A tiny Assembler budget forces eviction quickly; once the budget is
+    /// saturated, each additional round's stub (a short fixed-format line) should cost about the
+    /// same as the round it evicts, so total size stops climbing — unlike the pre-B5 behavior
+    /// where `msgs` grew by one full tool observation every round forever.
+    #[test]
+    fn eviction_plateaus_a_long_synthetic_session() {
+        let session = test_session();
+        let mut assembler = Assembler::new(200); // tiny — a couple of observations exhaust it
+        let turn_id = new_ulid();
+        let mut msgs: Vec<Msg> = vec![Msg::System("sys".into()), Msg::User("task".into())];
+        let mut observations: Vec<String> = Vec::new();
+        let mut tool_obs: Vec<ToolObsMeta> = Vec::new();
+        let mut evicted_idx: HashSet<usize> = HashSet::new();
+        let mut totals = Vec::new();
+
+        for round in 0..60 {
+            let fed = "y".repeat(300); // one simulated tool observation per round
+            tool_obs.push(ToolObsMeta {
+                msg_idx: msgs.len(),
+                tool_name: "read_file".into(),
+                len: fed.len(),
+            });
+            observations.push(fed.clone());
+            msgs.push(Msg::Tool {
+                call_id: format!("c{round}"),
+                content: fed,
+            });
+
+            let plan = context::plan_and_emit(
+                &session,
+                &mut assembler,
+                turn_id,
+                "sys",
+                None,
+                "",
+                "task",
+                &observations,
+            );
+            apply_evictions(&plan, &tool_obs, observations.len(), &mut msgs, &mut evicted_idx);
+            totals.push(msgs_len(&msgs));
+        }
+
+        // Without eviction this would be strictly, unboundedly increasing (300 bytes/round ⇒
+        // ~18000 bytes by round 60). With eviction applied, growth tapers off hard: the last
+        // 10 rounds add far less than the first 10 did.
+        let early_growth = totals[9] - totals[0];
+        let late_growth = totals[59] - totals[49];
+        assert!(
+            late_growth < early_growth,
+            "growth should taper off once the budget saturates: early={early_growth} late={late_growth}"
+        );
+        // And the plateaued total must stay a small, bounded multiple of one round's raw
+        // observation size — nowhere near the unbounded 60 * 300 = 18000 bytes it would reach
+        // without B5.
+        assert!(
+            totals[59] < 3000,
+            "expected a plateau well under naive linear growth, got {}",
+            totals[59]
+        );
+    }
+
+    /// (b) B5 REQUIREMENT: system prompt, task, memory, and repo-map are pinned and must never
+    /// appear among the Assembler's evicted fragments, however tight the budget — only tool
+    /// observations are ever eviction candidates.
+    #[test]
+    fn pinned_fragments_survive_eviction() {
+        let session = test_session();
+        let mut assembler = Assembler::new(1); // budget of ~1 token — maximal pressure
+        let turn_id = new_ulid();
+        let observations: Vec<String> = (0..20).map(|i| format!("tool result #{i}").repeat(20)).collect();
+
+        let plan = context::plan_and_emit(
+            &session,
+            &mut assembler,
+            turn_id,
+            "the system prompt",
+            Some("AGENTS.md memory content"),
+            "# Repository map\nsrc/main.rs",
+            "do the task",
+            &observations,
+        );
+
+        let evicted_ids: Vec<&str> = plan.evicted.iter().map(|(FragmentId(id), _)| id.as_str()).collect();
+        for pinned_id in ["system", "task", "repo_map", "memory:AGENTS.md"] {
+            assert!(
+                !evicted_ids.contains(&pinned_id),
+                "{pinned_id} must never be evicted, got evicted={evicted_ids:?}"
+            );
+            assert!(
+                plan.loaded.iter().any(|FragmentId(id)| id == pinned_id),
+                "{pinned_id} must still be loaded"
+            );
+        }
+        // Under this much pressure at least some tool observations must have been evicted —
+        // otherwise the test would not actually be exercising the eviction path.
+        assert!(!plan.evicted.is_empty(), "expected some observations to be evicted");
+    }
+
+    /// (c) B5 REQUIREMENT: an evicted observation leaves an honest stub in place — the model can
+    /// still see the call happened (tool name + original byte count), never silent, never
+    /// fabricated content.
+    #[test]
+    fn evicted_tool_result_becomes_an_honest_stub() {
+        let mut msgs = vec![
+            Msg::System("sys".into()),
+            Msg::User("task".into()),
+            Msg::Tool {
+                call_id: "c0".into(),
+                content: "z".repeat(500),
+            },
+        ];
+        let tool_obs = vec![ToolObsMeta {
+            msg_idx: 2,
+            tool_name: "grep".into(),
+            len: 500,
+        }];
+        let plan = ContextPlan {
+            loaded: vec![],
+            pinned: vec![],
+            summarized: vec![],
+            evicted: vec![(FragmentId("obs000000".into()), auto_events::event::EvictReason::Budget)],
+            tokens_by_class: Default::default(),
+            headroom: 0,
+            cache_hit_estimate: 0.0,
+        };
+        let mut evicted_idx: HashSet<usize> = HashSet::new();
+
+        apply_evictions(&plan, &tool_obs, 1, &mut msgs, &mut evicted_idx);
+
+        match &msgs[2] {
+            Msg::Tool { content, .. } => {
+                assert_eq!(content, "[evicted: grep output, 500 bytes]");
+            }
+            other => panic!("expected a Tool message, got {other:?}"),
+        }
+        assert!(evicted_idx.contains(&2));
+
+        // Idempotent: applying the same plan again must not corrupt the already-honest stub
+        // (e.g. by re-wrapping it as "[evicted: grep output, 40 bytes]" of the stub itself).
+        apply_evictions(&plan, &tool_obs, 1, &mut msgs, &mut evicted_idx);
+        match &msgs[2] {
+            Msg::Tool { content, .. } => assert_eq!(content, "[evicted: grep output, 500 bytes]"),
+            other => panic!("expected a Tool message, got {other:?}"),
+        }
     }
 }

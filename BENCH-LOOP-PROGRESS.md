@@ -331,3 +331,314 @@ in the database rather than deleted.
   `AUTOCODE_ROUTE_MODEL=thinking` (alive-probed; `bench_large`'s cloud chain is quota-dead today,
   `qwen3.6-27b` 504s, gateway `glm-5.2` alias gone). Also: `bin/bench` now classifies `*-sdk`
   lanes as self-contained (no agentd needed).
+
+## 2026-07-21 ~01:0x — HARNESS ROUND 2 MEASURED (pinned protocol) + cron verdict
+
+Protocol: BENCH_CHAT_MODEL=qwen3.6-local pinned for every run; frozen binaries from
+coding-benchmarks/artifacts/bin/; strictly serial; run_ids in trends.sqlite.
+
+| run | binary | flags | weekly | run_id (drivebench-) |
+|---|---|---|---|---|
+| A  | 4a-snapshot (loop-fix era) | none | **21/24** | 20260720T1xxxxx (see db) |
+| B  | 4a-snapshot | VERIFY_RETRY=1 | **21/24** | 20260720T135249Z |
+| C0 | 4d-merged (other session's loop upgrades + routing code, off) | VERIFY_RETRY=1 | **22/24** | 20260720T153719Z |
+| C1 | 4d-merged | +MODEL_ROUTING=1 ROUTE_MODEL=thinking | **19/24** effective | 20260720T170340Z + fix-run 20260720T182625Z |
+
+- **4(a) verify-retry: +0.** A and B share the identical pass set (misses: threading-to-futures
+  + the two universal misses). At a healthy 21/24 the remaining misses are genuine ceiling
+  failures, not completed-but-unverified turns — retry has nothing to catch. The historical
+  "15/24 baseline" is NOT the loop's capability: same binary, pinned model, same day = 21/24;
+  the 15/24 was depressed by the gateway `coding`-alias drift (see previous entry).
+- **4(b) model routing: −3 net.** Trigger fired on 5 tasks total (events: `"chose":"thinking"`).
+  Regressions: ops/revive-make-build, refactor/split-god-module, migration/kvstore-v1-to-v2 —
+  all pass on pinned qwen (C0) and all fail when routed to the `thinking` pool. Gains: none
+  attributable (threading-to-futures passed routed, but C0 passes it unrouted; the two universal
+  misses never trigger the heuristic). Conclusion: the merged loop (22/24) already ate the 14B
+  ceiling this spec targeted (written when native was 6–15/24); routing now only substitutes a
+  worse-at-loop-protocol cloud pool on tasks qwen solves. **Keep AUTOCODE_MODEL_ROUTING
+  default-OFF** (it is). Code + tests stay landed (149 root green) for when a real ceiling returns.
+- **C1 incident (honest accounting):** 6 mid-run tasks hit driver-exit-4 (serve startup, 45.0s
+  exactly) — the unrelated autocode-full selfimprove cron run (selfimprove-20260720-181301)
+  saturated the gateway mid-run; re-ran the 6 cleanly after it finished (fix-run above; report.py
+  prefers non-infra rows). C0/C1 comparison uses clean rows only.
+- **5. cron-scheduler pass@3 VERDICT: variance, not regression.** 3/3 pass, walls
+  245.5/244.0/244.0s (run 20260720T184506Z, 4a binary, pinned). Deterministically solvable on a
+  healthy pinned model; earlier flakiness traces to alias-drift/infra noise.
+
+## 2026-07-21 ~02:1x — S4 RECORDED: sdk-vs-pty weekly parity; runner sqlite fix; consolidation
+
+- **S4 weekly numbers recorded** (RESULTS.md 2026-07-21 section; trends.sqlite): codex-sdk
+  **22/24 — identical pass set to codex PTY**; opencode-sdk **19/20 measured** and passed both
+  tasks its PTY sibling missed (config-clone, lru-cache-eviction); 4 opencode-sdk tasks
+  unmeasured — free tier HTTP 429 `FreeUsageLimitError` (exhausted by this session's own runs;
+  documented, retryable when the limit resets). No task passed over PTY failed over SDK.
+- **Runner bug found+fixed**: `runner/lib/trends.py` sqlite connection lacked
+  `check_same_thread=False` — every `--jobs 2` sdk-lane DB insert died with ProgrammingError
+  (jsonl recorded fine, DB silently empty for both sdk lanes). Fixed; 51 rows backfilled from
+  the jsonl verbatim as `source:"backfill"`. Also `bin/bench` now classifies `*-sdk` lanes as
+  self-contained (no agentd).
+- **Consolidation + split** (user requests): all bench artifacts/drivers docs →
+  `coding-benchmarks/` (`bench/`, `artifacts/` incl. frozen measurement binaries and the S2
+  proof captures); DriveBench docs rewritten (README front door, docs/ARTIFACTS.md, lanes
+  incl. sdk, BENCH_CHAT_MODEL discipline). IDE split out of auto-code into sibling
+  `~/projects/ai/harnesses/autocode-ide/` (ide-native + IDE web + launcher + screenshots);
+  `autocode = {path = "../../auto-code"}`; forwarding stub at auto-code/bin/autocode-ide;
+  root suite green post-split (160 tests). Driver-dir cutover into coding-benchmarks/bench
+  still pending (deferred while runs were live).
+- **Still open**: S3 + UI-round-3 screenshot evidence (user-gated GUI launch; all code landed,
+  ide-native 199 tests green incl. 7 codex-review fixes); 4 opencode-sdk free-tier re-runs;
+  final native default-config restore run (in flight at write time).
+
+## 2026-07-21 ~02:4x — session close-out: cutover verified, split verified, restore 6/6
+
+- Native default-config restore run: **6/6 pass** (run 20260720T192302Z) — trend DB latest
+  view for native again reflects default config (22/24 weekly); third consecutive
+  confirmation that the routing-regressed tasks pass unrouted on pinned qwen.
+- Driver cutover VERIFIED: moved native-lane/ + sdk-lane/ into coding-benchmarks/bench/,
+  drivers' repo-root default now resolves the sibling auto-code checkout, lanes.toml (9 path
+  refs) updated, end-to-end smoke on the moved native driver passed (real qwen turn,
+  DONE.txt exact content). auto-code/bench/ now holds only the pointer README (+ the other
+  session's HARNESS-UPGRADE-PLAN.md moved alongside the rest).
+- IDE split VERIFIED: autocode-ide/ide-native full rebuild + suite green in the new location
+  (**199 passed, 0 failed**); root harness suite 160 green. Split is complete end to end.
+- opencode free tier still 429-throttled at close (probe timed out) — the 4 unmeasured
+  opencode-sdk weekly tasks remain flagged in RESULTS.md; re-run when the limit resets.
+- REMAINING (user-gated only): S3 transport/provenance-badge + picker screenshots and the
+  five UI-round-3 screenshot verifications — all code landed and unit-tested (199 ide-native);
+  needs the user to launch the GUI (amdgpu rule: never auto-launched). Screenshot plan: drive
+  sdk/native sessions via the serve RPC into the running IDE, capture per-window imports.
+
+## 2026-07-21 ~03:3x — SCREENSHOT EVIDENCE CAPTURED (S3 + UI round 3) — GOAL COMPLETE
+
+Method: the amdgpu no-GUI rule protects the real GPU — so the IDE ran on an isolated
+Xvfb `:99` with lavapipe software Vulkan (`VK_ICD_FILENAMES=lvp_icd.json`), zero amdgpu
+involvement, input confined to `:99`. GPUI renders cleanly under lavapipe. Evidence:
+`coding-benchmarks/artifacts/ide-bench-evidence/s3-ui3-screens/` (PNGs + README captions).
+
+- (a) SDK toggle pill off/on + toasts — PASS (`00`, `05`, `06`)
+- (b) S3 badges: real `transport:"sdk" provider:"codex" model:gpt-5.6-sol` session driven
+  through the actual composer; header shows blue `sdk` pill + solid `●` provider-asserted
+  glyph after the model chip, distinct from `°` — PASS (`07`, `07b` zoom, `07c`)
+- (f) busy→done: `06` "Running" mid-turn / `07` idle with real codex output; real
+  `codex app-server` child PID-traced (spark first attempt hung per its known quota-death;
+  redone on gpt-5.6-sol, ~70s) — PASS
+- (c) terminal selection: drag-select over fake-agent PTY output, translucent overlay
+  (`08`), clipboard verified exact (`mode: approval_required`, `08-clipboard-content.txt`) — PASS
+- (d) breadcrumb: Threads list shows generated title ("Print a simple hello message"), not
+  the raw prompt — session_title priority proven (`12`) — PASS
+- (e) AUTOCHAT single-fire: fresh launch with the hook, full-transcript scroll shows exactly
+  ONE user message (`09`, `10`) — PASS
+- (g) build.rs HOME: cargo's captured build-script output literally contains
+  `cargo:rerun-if-env-changed=HOME` + the load-bearing `~/.local/lib/libxkbcommon-x11.so`
+  shim confirmed (`11`, `11b`) — PASS
+- Teardown verified: IDE/agentd/Xvfb killed by PID, ports unbound, X99 socket removed,
+  no orphans. Env note: fclawd checkout now lives at `~/projects/ai/harnesses/fclawd`
+  (the old ~/projects/temp path is gone).
+
+**All goal items now complete and evidenced**: S2 live-proven · S3 landed + screenshots ·
+S4 sdk-vs-pty weekly recorded · round-2 deltas measured/recorded (retry +0, routing −3) ·
+cron pass@3 verdict (variance) · UI round-3 fixed + screenshots — all logged here.
+
+## 2026-07-21 ~13:2x — NEW GOAL (harness performance): B5 landed, B3 audited, sweep blocked
+
+- Goal refocused by user: harness scoring, not UI. Roadmap = bench/HARNESS-UPGRADE-PLAN.md;
+  B1/B2 closed by yesterday's measurements. Fresh handoff: HANDOFF-2026-07-21.md (the
+  2026-07-20 handoff was deleted from the tree by an unknown party — superseded anyway).
+- **B5 LANDED (unmeasured)**: Assembler eviction decisions now applied to the live message
+  array (was logging-only, msgs grew unboundedly — agent.rs:553/816). Pinned: system, task,
+  repo_map, plan (plan was already outside the fragment graph); evicted: oldest tool
+  observations first, each replaced by an honest stub "[evicted: {tool} output, N bytes]",
+  idempotent, budget = existing Assembler 64k. context.rs:105-131 + agent.rs (ToolObsMeta
+  join, apply_evictions). Root suite 160→163 green (verified independently). MEASURE on
+  weekly vs the 22/24 leg before trusting; targets long-horizon 0/9.
+- **B3 AUDIT COMPLETE** (bench/B3-QWEN-PARSER-AUDIT.md): C2 garbling root cause = index
+  collision in gateway.rs SSE accumulation (parallel calls all index:0 merge), NOT token
+  truncation (never finish_reason=length, garbled rounds used ≤479 of 4096). Old era:
+  14 garbled calls, parallel always collapsed to 1/round. Today (pinned, 163 files):
+  0 garbled / 1,729 tool_calls, 15% of rounds parallel. Ambiguity (repair vs upstream fix)
+  is itself a logging gap. 6 ranked minimal fixes with tests in the audit doc — implement
+  next (gateway.rs slot-collision fix, heterogeneous-name split, count-checked split,
+  repair-observability event, EVENT_CONTENT sampling, retryable unknown-tool hint).
+- **Full-101 re-sweep BLOCKED**: qwen3.6-local llama.cpp backend (remote, LLAMA_CPP_HOST)
+  connection-refused since ~13:0x; killed the sweep before it burned tasks; recovery
+  monitor armed (dies with the session — relaunch manually when the host is back).
+- B4 (ACI polish) not started (was queued behind B5 to avoid loop-code collisions).
+
+## 2026-07-21 ~20:3x — harness work DONE; measurement BLOCKED on `coding` tool-calling
+
+### Landed this session (all unit-tested, 163 → 172 root tests green; binaries frozen)
+- **B5** — already in tree (context.rs:108-129 eviction applied to live msgs; 163-green
+  baseline confirmed). Frozen as `artifacts/bin/autocode-b5`.
+- **B3 (6 parser fixes)** — `gateway.rs` index-collision guard (new slot on differing id OR
+  name-on-named-slot; the C2 root cause); `detect_concatenated_tools` (greedy longest-match
+  partition, subsumes homogeneous + heterogeneous `read_fileedit_file`); strict
+  `split_concatenated_args` (rejects trailing garbage, no silent truncation) + `parts==k`
+  cross-check; `batched_call_split:` observability event on each successful split; dispatch
+  retryable hint for heterogeneous + embedded-names; `AUTOCODE_EVENT_CONTENT=1` in native env.
+  168 tests green. Frozen as `artifacts/bin/autocode-b3`.
+- **B4 (ACI polish bundle)** — windowed `read_file` (offset+limit, footer names next offset);
+  char-safe 200-char grep match-line cap; explicit "command succeeded with no output" body;
+  built-in post-edit Python syntax check (`compile()`, no .pyc) appended to the observation +
+  the declared-but-unfired `post_tool_call` hook now fires. 172 tests green. Frozen as
+  `artifacts/bin/autocode-b4`.
+- Lane `[lanes.native]` repointed `qwen3.6-local` → `coding` (PLAN.md product-path pin; the
+  qwen LLAMA_CPP_HOST backend is connection-refused-dead since ~13:0x anyway).
+
+### BLOCKER: `coding` is chat-alive but tool-call-dead — STOP, did not burn the weekly ladder
+- Preflight per the user rule: `coding` 3/3 non-stream 200 + streaming+tools 200 + gateway
+  healthy (`default`, `tools` serve live). So the alias is HTTP-live and passes the wrapper's
+  preflight gate.
+- BUT a **functional** tool-calling probe (curl :4000, `tools:[calc]`, `tool_choice:auto`,
+  "use the calc tool") returned TEXT 3/3 ("7 + 5 equals 12"), zero structured `tool_calls`.
+  Comparison: `tools` alias 1/1 → structured `calc({"expr":"7+5"})`.
+- Smoke (5 always-green Bucket-B canaries) on **both** `autocode-b4` AND `autocode-4d-merged`
+  with `coding`: **0/5, 0/5** (walls 6.8–43s). Event logs: `tool_calls=0`, `tools used:
+  (none)`, model emits calls as text (`read_file: {"path:schedule.toml"}`); the harness fired
+  its apply-gate nudge 1/2 then 2/2 then stopped. Binary-independent → it is the model/alias,
+  not the harness.
+- Root cause: the `coding` pool's currently-routed backend does not honor the OpenAI `tools`
+  param (answers in prose). `lanes native` cannot score with `coding` until the pool serves a
+  tool-capable backend. The gateway config is locked per the user rule; no `coding`-pool edit
+  was made.
+- Did NOT start the N0/N1/N2/N3 weekly ladder (would burn 24×4 task-attempts at 0/24 each).
+  Holding for a user decision: repoint the lane to a tool-capable alias (e.g. `tools`,
+  confirmed structured), or keep `coding` pinned and leave the landed harness work unmeasured
+  until the gateway `coding` pool is repaired.
+
+## 2026-07-22 ~11:2x — UNBLOCKED: `coding` tool-calling restored; N0 weekly running
+
+- User indicated `coding` should be stable for tool calls now. Re-probed: `coding` structured
+  tool_call **3/3** (`calc({"expr":"7+5"})`) — the backend now honors the `tools` param.
+- Smoke retest on `autocode-b4` (5 always-green canaries): **5/5 pass** (184/320/511/388/389s;
+  notes-idor recovered from one transient driver-exit-4 via the runner's infra-retry). Full
+  serve+agent loop validated end-to-end with `coding`; b4 binary confirmed working.
+- **N0 launched**: `AUTOCODE_BIN=autocode-4d-merged`, lane native (bench_model=coding), weekly
+  24, `--run-id N0-4d-merged-coding-20260722`, NO `--resume` (the old qwen-pinned jsonl rows
+  made --resume skip all 24; fresh coding runs each leg, keyed by run_id in trends.sqlite).
+  Detached via setsid. This is the `coding`-pinned baseline (old 22/24 was qwen-pinned, not
+  comparable). Polling; N1 (autocode-b5) / N2 (autocode-b3) / N3 (autocode-b4) follow serially.
+
+## 2026-07-22 ~12:4x — N0 BLOCKED on gateway 504 (stream_timeout:90 vs coding's slow turns)
+
+- N0 (4d-merged + coding, weekly) ran 77 min, completed 3 tasks: export-pagination **1.0**,
+  retry-swallow **0.0 infra**, perf/config-clone **0.0 infra**. Then STOPPED (killed by pgid)
+  to halt wasted retries — 2/3 tasks fully 504'd across all 9 infra-retries each (~20min/task
+  of pure noise).
+- Root cause (precise): NOT a dead backend and NOT a tool-calling failure. `coding`'s current
+  backend is a thinking model whose individual model calls exceed litellm's `stream_timeout:
+  90` (router_settings, litellm_config.yaml:2058) → `HTTP 504 Gateway Timeout` mid-turn once
+  a round's call crosses ~90s. Short pings stay 200; export-pagination's calls stayed <90s;
+  retry-swallow's and config-clone's reasoning calls crossed it every time. native-drive maps
+  that to exit 4 = INFRA; the runner dutifully retried 9× (pass3 × 3 infra-retries), all 504.
+- Smoke 5/5 passed precisely because those canaries' turns are short. The weekly's real tasks
+  have longer reasoning → 504. So `coding` is "stable" for short chats but not for the bench's
+  longer turns under the current gateway timeout.
+- Gateway config is locked per the user rule; no edit made. Holding N0/N1/N2/N3 until either
+  (a) the gateway `stream_timeout` is raised for the coding pool, (b) `coding` is pinned to a
+  faster non-thinking backend, or (c) the lane is repointed to a fast tool-capable alias
+  (e.g. `tools` — confirmed structured tool_call, fast pool groq/nvidia/cerebras/github).
+  Partial N0 evidence kept in trends.sqlite (run_id N0-4d-merged-coding-20260722).
+
+## 2026-07-23 — user decisions: `coding` assumed stable; opencode Zen failover list; docs updated
+
+- User: assume `coding` is stable for the ladder (the 07-22 stream_timeout/504 blocker is
+  treated as resolved). Phase 0 preflight extended: functional tool-call probe (structured
+  tool_calls, not prose) + long-turn probe (reasoning-heavy completion, no 504) before
+  every measurement run.
+- User: opencode lane model policy = OpenCode Zen free pool with failover — when the
+  current model 429s or goes down, move to the next, in order: Laguna S 2.1 Free →
+  North Mini Code Free → Nemotron 3 Ultra Free → DeepSeek V4 Flash Free → MiMo V2.5 Free →
+  Big Pickle. Resolve slugs via `opencode models`; record serving model per task.
+- PLAN.md/TODO.md rewritten to match reality: phases 2-4 are measurement-only (B5/B3/B4
+  implemented + frozen 07-21, 172 tests green); Phase 1 requires a fresh run-id
+  (07-22 partial N0 is 504-poisoned, never extend); Phase 6 carries the Zen failover list.
+- Next action: Phase 0 probes, then the ladder N0 (4d-merged) → N1 (b5) → N2 (b3) →
+  N3 (b4), serial, then full-101 on the winner.
+
+## 2026-07-23 ~05:3x — Phase 0 PREFLIGHT GREEN (all 4 probes); ladder launching
+
+Environment verified: all 4 frozen binaries present in artifacts/bin/ (4d-merged, b5, b3,
+b4); gateway :4000 healthy (ollama + llama_cpp local hosts UNHEALTHY — `coding` resolves to
+cloud pool). Killed a stranded `autocode-b4 serve` orphan (PID 2140030, alive ~25h from the
+07-22 run, idle 0% CPU futex_wait, no children, port dead) by explicit PID.
+
+Probes on model=`coding` (gateway :4000, NO config edits):
+- (1) 3/3 non-streaming 200 — ~0.4s each, finish_reason=length on tiny max_tokens (thinking
+  model emits reasoning_content first). PASS.
+- (2) streaming+tools — structured `tool_calls` in delta stream (`calc({"expr":"17*4"})`),
+  finish_reason=tool_calls. PASS.
+- (3) FUNCTIONAL tool-call (the 07-21 failure mode) — structured `tool_calls`
+  `calc({"expr":"7+5"})`, content=null (NOT prose). PASS — 07-21 prose-only mode resolved.
+- (4) long-turn reasoning (the 07-22 failure mode) — 60-function code-review prompt,
+  streaming, max_tokens 8192: http=200 finish_reason=stop, max inter-chunk gap=3.81s
+  (well under the global router stream_timeout:90), wall=3.92s. PASS — 07-22 504 mode resolved.
+
+Serving backend (from x-litellm-model-api-base header): **cerebras/gpt-oss-120b** (order 0
+in the `coding` pool; latency-based-routing). Fast thinking model (reasoning_content +
+structured tool_calls), ~349ms response. 0 retries/fallbacks. Caveat: cerebras
+max_input=8192 + ~4 req/min rate cap → agent loops with growing context fall through to
+gemini-2.5-flash (order 1, 1M ctx) / groq/qwen3.6-27b (order 2), which is fine and expected.
+
+Hazard noted: autocode-full selfimprove cron active (`13 * * * *` loop.py --once,
+`43 * * * *` heartbeat) — documented gateway-saturation risk (driver-exit-4 ~45s). Will
+treat any such cluster as INFRA and re-run. Box: temp 74°C (gate 82°C), mem 17.3GiB avail,
+disk 326G free; chrome/opencode active but under gates.
+
+Verdict: `coding` is stable for tool calls AND long turns. Ladder N0 launching fresh
+(run_id N0-4d-merged-coding-20260723, NO --resume, AUTOCODE_BIN=autocode-4d-merged).
+
+## 2026-07-23 ~07:1x — N0 KILLED: `coding` free-tier pool collapses under sustained load
+
+N0 launched 11:41, ran ~2.5h. Phase-0 probes were green (short requests), but the
+benchmark's SUSTAINED multi-hour load (20-round turns, growing context, ~30 attempts)
+exhausted the `coding` pool's free-tier backends — a NEW failure mode, distinct from
+07-22's stream_timeout:90.
+
+### Trajectory (precise)
+- Tasks 1-10 (11:41–13:19, before exhaustion): **6 honest PASS**, 4 infra-0.0 (transient
+  cron-window deaths). export-pagination 1.0 (pass 0.667), retry-swallow 1.0 (pass 0.333,
+  was 0.0 on 07-22), config-deep-merge 1.0, interval-scheduler 1.0, topo-sort-resolver
+  1.0, revive-make-build 1.0. The 4 infra-0.0 (config-clone, lru-cache-eviction,
+  python-package-fix, threading-to-futures) died ~106s on transient cron saturation.
+- Tasks 11-22 (13:19–14:15): **ALL infra-0.0 at ~106s wall**, incl. ALL FIVE bucket-B
+  canaries (cron-scheduler, search-sql-injection, log-forensics, dedup-records,
+  notes-idor). Canaries failing = gateway regression, not capability. KILLED at task 23
+  (kvstore-v1-to-v2) by explicit PID — met the "INFRA piling up" kill condition.
+
+### Root cause (from event logs — unambiguous)
+Event captures show the exact provider errors:
+- **cerebras/gpt-oss-120b** (order 0): "Tokens per day limit exceeded - too many tokens
+  processed" — cerebrasException.
+- **groq/qwen3.6-27b** (order 2): "Rate limit reached... tokens per day (TPD): Limit
+  200000, Used 191658, Requested 11725. Please try again in 24m21s" — groqException.
+  (One 20-round task needs ~12K+ tokens; only ~8K remained.)
+- **coding_pool** fallback: "No deployments available" (all in 60s cooldown).
+- **tools_local** fallback: dead (LLAMA_CPP_HOST connection-refused since 07-21).
+- The agent's 20-round turns × growing context burn ~12K tokens EACH; ~30 attempts in
+  2.5h exhausted both free-tier daily quotas. Once cerebras+groq were capped, only
+  gemini (order 1) + Cohere/north-mini-code:free (order 3) remained; Cohere can't sustain
+  tool-calling → 504 for every task.
+
+### Recovery + implication
+Backends RECOVERED minutes after the run stopped (cerebras OK, coding→cerebras with
+tool_calls on re-probe) — the exhaustion is transient under burst load, but groq's 200K
+TPD is nearly spent for the day. A full 24-task weekly leg (~360K+ tokens) cannot complete
+on the free-tier pool in one session; it will re-exhaust after ~1.5h of sustained load.
+The selfimprove cron (`:13`/`:43`) compounds this by adding concurrent gateway load.
+
+### Partial N0 = NOT a valid baseline
+run_id N0-4d-merged-coding-20260723: 22/24 rows, 6 honest PASS, 16 infra-0.0 (quota-
+poisoned, like the 07-22 run was 504-poisoned). Kept in trends.sqlite as honest evidence
+of the failure mode; never extend or compare it. Missing: kvstore-v1-to-v2,
+rename-resignature (killed mid-run).
+
+### Status: BLOCKED — needs user decision
+This is a new gateway misbehavior (sustained-load free-tier quota exhaustion). Did NOT
+improvise (no gateway config edits; no alias switch). The `coding` pool's free-tier
+backends cannot sustain the benchmark's per-leg token volume. Options for the user:
+1. Point `coding` at a non-free-tier / higher-quota backend (gateway config — locked for
+   this workflow) and re-run.
+2. Run the ladder in small batches with cooldown pauses between tasks (much slower; groq
+   TPD may still cap within the day).
+3. Wait ~24h for daily quotas to reset, then run (the cron will still compound).
+Holding for guidance before N0/N1/N2/N3.

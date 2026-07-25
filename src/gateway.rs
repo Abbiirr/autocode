@@ -403,20 +403,52 @@ impl StreamState {
                         arguments: String::new(),
                     });
                 }
-                let slot = &mut self.tool_calls[index];
-                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                    if !id.is_empty() {
-                        slot.id = id.to_string();
-                    }
+                // B3/Fix1 — index-collision guard (the C2 garbling root cause). Upstream
+                // stream emulators (vLLM/SGLang on qwen-coder-style tool-call emission) can
+                // reuse one `index` for two DISTINCT calls, which silently concatenated names
+                // and arguments into one mangled call (`read_fileedit_file…`). In well-formed
+                // OpenAI streaming `id` and `function.name` arrive ONLY on the FIRST delta of
+                // each call; every later delta carries only `function.arguments` fragments and
+                // an unchanged id. So either (a) a non-empty `id` that differs from the slot's
+                // already-set non-empty id, or (b) a non-empty `function.name` arriving on a
+                // slot that already has a name, is definitive evidence of a NEW call reusing
+                // this index — push a fresh slot and target it instead of merging.
+                let incoming_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let incoming_name = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let slot_id = self.tool_calls[index].id.clone();
+                let slot_has_name = !self.tool_calls[index].name.is_empty();
+                let id_collision = incoming_id
+                    .map_or(false, |id| !slot_id.is_empty() && id != slot_id.as_str());
+                let name_collision = incoming_name.is_some() && slot_has_name;
+                let target = if id_collision || name_collision {
+                    self.tool_calls.push(ToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                    });
+                    self.tool_calls.len() - 1
+                } else {
+                    index
+                };
+                let slot = &mut self.tool_calls[target];
+                if let Some(id) = incoming_id {
+                    slot.id = id.to_string();
                 }
                 let func = tc.get("function");
-                if let Some(n) = func.and_then(|f| f.get("name")).and_then(Value::as_str) {
+                if let Some(n) = incoming_name {
                     slot.name.push_str(n);
                 }
                 if let Some(a) = func.and_then(|f| f.get("arguments")).and_then(Value::as_str) {
                     if !a.is_empty() {
                         slot.arguments.push_str(a);
-                        out.push(StreamDelta::ToolCall { index, args: a.to_string() });
+                        out.push(StreamDelta::ToolCall { index: target, args: a.to_string() });
                     }
                 }
             }
@@ -646,6 +678,43 @@ mod tests {
         assert_eq!(r.tool_calls[0].name, "read_file");
         assert_eq!(r.tool_calls[0].arguments, "{\"path\":\"a.py\"}");
         assert_eq!(r.finish, "tool_calls");
+    }
+
+    #[test]
+    fn stream_index_collision_on_reused_index_splits_into_separate_calls() {
+        // B3/Fix1: upstream reuses index 0 for two distinct calls carrying different ids.
+        // Pre-fix this concatenated both into one mangled call; post-fix they split cleanly.
+        let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"}}]}}]}\n\
+                   data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_b\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"b.py\\\"}\"}}]}}]}\n\
+                   data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\
+                   data: [DONE]\n";
+        let mut st = StreamState::new();
+        st.push(sse.as_bytes());
+        let r = st.into_result();
+        assert_eq!(r.tool_calls.len(), 2, "two distinct calls must NOT merge");
+        assert_eq!(r.tool_calls[0].name, "read_file");
+        assert_eq!(r.tool_calls[0].arguments, "{\"path\":\"a.py\"}");
+        assert_eq!(r.tool_calls[1].name, "edit_file");
+        assert_eq!(r.tool_calls[1].arguments, "{\"path\":\"b.py\"}");
+    }
+
+    #[test]
+    fn stream_index_collision_on_name_boundary_splits_heterogeneous() {
+        // B3/Fix1: no ids carried, but a second complete name arrives at a slot that already
+        // has a name — a new call reusing the index. In well-formed streaming a name appears
+        // ONLY on a call's first delta, so this is definitive evidence of a second call.
+        let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"}}]}}]}\n\
+                   data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.py\\\"}\"}}]}}]}\n\
+                   data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\
+                   data: [DONE]\n";
+        let mut st = StreamState::new();
+        st.push(sse.as_bytes());
+        let r = st.into_result();
+        assert_eq!(r.tool_calls.len(), 2, "heterogeneous same-index calls must split");
+        assert_eq!(r.tool_calls[0].arguments, "{\"path\":\"a.py\"}");
+        assert_eq!(r.tool_calls[1].arguments, "{\"path\":\"b.py\"}");
+        assert_eq!(r.tool_calls[0].name, "read_file");
+        assert_eq!(r.tool_calls[1].name, "read_file");
     }
 
     #[test]

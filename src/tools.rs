@@ -281,37 +281,79 @@ fn whole_file_fallback_hint(failures_on_this_file: u32) -> String {
 
 /// If `name` is exactly a known tool name repeated k≥2 times, return `(base, k)` (longest base
 /// wins). Otherwise `None` — a normal single call passes straight through.
+///
+/// Homogeneous-only view (one base repeated). For heterogeneous concatenations
+/// (`read_fileedit_file`) use [`detect_concatenated_tools`], which subsumes this case and is
+/// what the repair path actually consults. Kept as a narrow public helper for callers/tests
+/// that specifically ask "is this ONE tool self-repeated?".
 pub fn detect_repeated_tool(name: &str, known: &[&str]) -> Option<(String, usize)> {
-    known
-        .iter()
-        .filter(|b| !b.is_empty() && name.len() > b.len() && name.len() % b.len() == 0)
-        .filter_map(|b| {
-            let k = name.len() / b.len();
-            (k >= 2 && *name == b.repeat(k)).then(|| (b.to_string(), k))
-        })
-        .max_by_key(|(b, _)| b.len())
+    let parts = detect_concatenated_tools(name, known)?;
+    let first = parts[0].as_str();
+    // detect_concatenated_tools already guarantees ≥2 parts; homogeneous = all identical.
+    parts.iter().all(|p| p == first).then(|| (first.to_string(), parts.len()))
 }
 
-/// Split a possibly-concatenated JSON argument blob (`{"path":"a"}{"path":"b"}`) into its
-/// sequential objects, each re-serialized. Empty when the payload is null/blank/unparseable — the
-/// signal that the batched call is NOT recoverable and must be rejected instead of split.
-pub fn split_concatenated_args(arguments: &str) -> Vec<String> {
-    serde_json::Deserializer::from_str(arguments)
-        .into_iter::<Value>()
-        .take_while(Result::is_ok)
-        .filter_map(Result::ok)
-        .filter(|v| !v.is_null())
-        .map(|v| v.to_string())
-        .collect()
+/// If `name` partitions ENTIRELY into ≥2 known tool names (greedy longest-match), return that
+/// partition. Handles both homogeneous self-repeats (`read_fileread_file` → `[read_file,
+/// read_file]`) and heterogeneous concatenations (`read_fileedit_file` → `[read_file,
+/// edit_file]`) — the latter is the shape [`detect_repeated_tool`] misses but still reaches
+/// [`crate::agent::Agent::dispatch`] as one mangled call. `None` for a normal single call or
+/// for any name with residual characters no known tool accounts for.
+pub fn detect_concatenated_tools(name: &str, known: &[&str]) -> Option<Vec<String>> {
+    if name.is_empty() {
+        return None;
+    }
+    // Greedy longest-match: try the longest known name first at each position so a longer
+    // prefix like `read_file` wins over a hypothetical shorter `read` even if both are known.
+    let mut sorted: Vec<&str> = known.iter().copied().filter(|s| !s.is_empty()).collect();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = name;
+    while !rest.is_empty() {
+        let matched = sorted.iter().find(|k| rest.starts_with(*k))?;
+        parts.push(matched.to_string());
+        rest = &rest[matched.len()..];
+    }
+    (parts.len() >= 2).then_some(parts)
 }
 
-/// The structured, retryable rejection for a batched tool call whose arguments could not be
-/// recovered. Tells the model exactly what happened and what to do differently.
+/// Split a concatenated JSON argument blob (`{"path":"a"}{"path":"b"}`) into its sequential
+/// objects, each re-serialized. `None` when the payload is blank/unparseable OR when any
+/// trailing garbage follows the last object — the strict signal that the batched call is NOT
+/// cleanly recoverable and must be rejected (B3/Fix3) rather than partially accepted. Silent
+/// truncation on the first parse error previously dropped the model's remaining calls.
+pub fn split_concatenated_args(arguments: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for item in serde_json::Deserializer::from_str(arguments).into_iter::<Value>() {
+        match item {
+            Ok(v) if !v.is_null() => parts.push(v.to_string()),
+            Ok(_) => {} // a bare `null` fragment is skipped, not fatal
+            Err(_) => return None, // mid-stream or trailing-garbage parse failure → reject
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The structured, retryable rejection for a homogeneous batched tool call whose arguments
+/// could not be recovered (`detect_repeated_tool` shape: one base repeated k times).
 pub fn batched_call_hint(name: &str, base: &str, k: usize) -> String {
     format!(
         "tool-call rejected: the tool name `{name}` is `{base}` repeated {k} times — several \
          parallel `{base}` calls were concatenated into one malformed call. Issue each `{base}` as \
          a SEPARATE tool call, one per response, and read each result before the next."
+    )
+}
+
+/// The structured, retryable rejection for a heterogeneous concatenation (`read_fileedit_file`)
+/// whose arguments could not be recovered. `parts` is the recovered name partition; the model
+/// is told exactly which distinct calls it tried to fuse.
+pub fn concatenated_call_hint(name: &str, parts: &[String]) -> String {
+    format!(
+        "tool-call rejected: `{name}` is {} tool calls concatenated into one malformed call \
+         ({}). Issue each as a SEPARATE tool call, one per response, and read each result before \
+         the next.",
+        parts.len(),
+        parts.join(" + ")
     )
 }
 
@@ -590,6 +632,28 @@ impl Tool for ListFiles {
 // read_file
 // --------------------------------------------------------------------------------------
 
+/// B4: render a 1-based, line-numbered window of `content`. `offset` is 1-based; `limit`
+/// caps the line count (`None` ⇒ all). Returns `(start_idx, end_idx, numbered_body)` where the
+/// indices are 0-based half-open `[start, end)` into the line array — the caller builds the
+/// human header (totals + "next offset") from them. Pure over the content string, so directly
+/// unit-testable without a workspace or effect broker.
+pub fn render_line_window(content: &str, offset: usize, limit: Option<usize>) -> (usize, usize, String) {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = offset.saturating_sub(1).min(total);
+    let end = match limit {
+        Some(n) => (start + n).min(total),
+        None => total,
+    };
+    let numbered = lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{:>4}  {l}", start + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (start, end, numbered)
+}
+
 pub struct ReadFile {
     d: ToolDescriptor,
     e: Vec<EffectSpec>,
@@ -600,10 +664,14 @@ impl ReadFile {
         Self {
             d: ToolDescriptor::new(
                 "read_file",
-                "Read a file's contents with line numbers. Read a file before editing it.",
+                "Read a file's contents with line numbers. Read a file before editing it. For large files, pass `offset` (1-based first line, default 1) and `limit` (max lines) to read just a window — the footer names the next offset so you can page through without re-reading the whole file each turn.",
                 schema(json!({
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": {
+                        "path": { "type": "string" },
+                        "offset": { "type": "integer", "description": "1-based first line to show (default 1)" },
+                        "limit": { "type": "integer", "description": "max lines to show (default: whole file)" }
+                    },
                     "required": ["path"]
                 })),
                 empty_schema(),
@@ -628,6 +696,15 @@ impl Tool for ReadFile {
     async fn call(&self, args: Value, ctx: &dyn ToolCtx) -> Result<ToolOutcome, ToolError> {
         let path = arg_str(&args, "path")?;
         let abs = resolve_in_workspace(ctx.cwd(), path).map_err(ToolError::BadArgs)?;
+        // B4: optional window — `offset` (1-based) + `limit`. No `limit` ⇒ whole file (backward
+        // compatible). A footer names the next offset so the model can page large files instead
+        // of re-reading (and re-paying for) the whole file every turn.
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let limit = args.get("limit").and_then(Value::as_u64).map(|n| n as usize);
         let req = request(
             EffectClass::FsRead,
             RiskTier::ReadOnly,
@@ -641,22 +718,29 @@ impl Tool for ReadFile {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                // Record for read-before-edit.
+                // Record for read-before-edit (the WHOLE file, regardless of the window shown,
+                // so a subsequent edit_file on a later line still passes the read gate).
                 self.work
                     .lock()
                     .unwrap()
                     .read_files
                     .insert(abs.clone(), content.clone());
-                let numbered = content
-                    .lines()
-                    .enumerate()
-                    .map(|(i, l)| format!("{:>4}  {l}", i + 1))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Ok(ToolOutcome::text(
-                    format!("read {path} ({} lines)", content.lines().count()),
-                    numbered,
-                ))
+                let (start, end, numbered) = render_line_window(&content, offset, limit);
+                let total = content.lines().count();
+                let mut header = format!("read {path} ({total} lines)");
+                if limit.is_some() {
+                    if end < total {
+                        header.push_str(&format!(
+                            "; showing lines {}-{}; next offset={}",
+                            start + 1,
+                            end,
+                            end + 1
+                        ));
+                    } else {
+                        header.push_str(&format!("; showing lines {}-{}", start + 1, end));
+                    }
+                }
+                Ok(ToolOutcome::text(header, numbered))
             }
             EffectOutcome::Denied { reason } => Err(ToolError::Denied(reason)),
             EffectOutcome::Staged { .. } => Ok(ToolOutcome::error("read staged (unexpected)")),
@@ -667,6 +751,19 @@ impl Tool for ReadFile {
 // --------------------------------------------------------------------------------------
 // grep (fixed-string line search, deterministic, read-only)
 // --------------------------------------------------------------------------------------
+
+/// B4: trim and char-boundary-safe width-cap a grep match line so one minified/very-long line
+/// can't dominate the result list (each match stays one manageable line). `max_chars` counts
+/// chars not bytes, so a multi-byte cut never panics; an ellipsis marks a truncation.
+pub fn cap_match_line(line: &str, max_chars: usize) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut s: String = trimmed.chars().take(max_chars).collect();
+    s.push('…');
+    s
+}
 
 pub struct Grep {
     d: ToolDescriptor,
@@ -748,7 +845,7 @@ impl Tool for Grep {
                 scanned += 1;
                 for (i, line) in content.lines().enumerate() {
                     if line.contains(pattern) {
-                        matches.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+                        matches.push(format!("{rel}:{}: {}", i + 1, cap_match_line(line, 200)));
                         if matches.len() >= 100 {
                             break;
                         }
@@ -1098,7 +1195,7 @@ fn run_and_format(ctx: &dyn ToolCtx, req: EffectRequest) -> Result<ToolOutcome, 
             let exit = output.get("exit").and_then(Value::as_i64).unwrap_or(-1);
             let stdout = output.get("stdout").and_then(Value::as_str).unwrap_or("");
             let stderr = output.get("stderr").and_then(Value::as_str).unwrap_or("");
-            let body = format!("exit={exit}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            let body = format_run_body(exit, stdout, stderr);
             let mut o = ToolOutcome::text(format!("exit {exit}"), body);
             o.is_error = exit != 0;
             Ok(o)
@@ -1109,6 +1206,16 @@ fn run_and_format(ctx: &dyn ToolCtx, req: EffectRequest) -> Result<ToolOutcome, 
             format!("review {review_id}"),
         )),
     }
+}
+
+/// B4: render a run_command/bash result body. A successful command that produced NO output is
+/// shown explicitly as such — an empty `--- stdout ---\n\n--- stderr ---\n` block left models
+/// guessing whether the command even ran. Pure over (exit, stdout, stderr) ⇒ unit-testable.
+pub fn format_run_body(exit: i64, stdout: &str, stderr: &str) -> String {
+    if exit == 0 && stdout.is_empty() && stderr.is_empty() {
+        return "exit=0\n(command succeeded with no output)".to_string();
+    }
+    format!("exit={exit}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
 }
 
 // --------------------------------------------------------------------------------------
@@ -1535,7 +1642,7 @@ mod tests {
     fn recovers_concatenated_read_file_arguments() {
         // When the concatenated argument objects survive, split into one clean call per object.
         let args = r#"{"path":"a.py"}{"path":"b.py"}{"path":"c.py"}{"path":"d.py"}"#;
-        let parts = split_concatenated_args(args);
+        let parts = split_concatenated_args(args).unwrap();
         assert_eq!(parts.len(), 4);
         assert_eq!(parts[0], r#"{"path":"a.py"}"#);
         assert_eq!(parts[3], r#"{"path":"d.py"}"#);
@@ -1546,12 +1653,65 @@ mod tests {
         // The observed effect had `params:null` — the arguments did not parse. Recovery yields
         // nothing, so the call must be rejected with an actionable, retryable instruction (NOT a
         // silent null-param read that blinds the model).
-        assert!(split_concatenated_args("").is_empty());
-        assert!(split_concatenated_args("null").is_empty());
+        assert!(split_concatenated_args("").is_none());
+        assert!(split_concatenated_args("null").is_none());
         let hint = batched_call_hint("read_fileread_fileread_fileread_file", "read_file", 4);
         assert!(hint.contains("SEPARATE"), "{hint}");
         assert!(hint.contains("one per response"), "{hint}");
         assert!(hint.contains("read_file"), "{hint}");
+    }
+
+    #[test]
+    fn detects_heterogeneous_concatenated_names() {
+        // B3/Fix2: a concatenation of DIFFERENT known tools partitions cleanly.
+        assert_eq!(
+            detect_concatenated_tools("read_fileedit_file", KNOWN),
+            Some(vec!["read_file".to_string(), "edit_file".to_string()])
+        );
+        assert_eq!(
+            detect_concatenated_tools("read_filegrepread_file", KNOWN),
+            Some(vec!["read_file".to_string(), "grep".to_string(), "read_file".to_string()])
+        );
+        // Homogeneous self-repeats also partition (detect_repeated_tool is the narrow view).
+        assert_eq!(
+            detect_concatenated_tools("read_fileread_file", KNOWN),
+            Some(vec!["read_file".to_string(), "read_file".to_string()])
+        );
+        // A normal single call never partitions into ≥2.
+        assert_eq!(detect_concatenated_tools("read_file", KNOWN), None);
+        // Residual characters no known tool accounts for → not recoverable.
+        assert_eq!(detect_concatenated_tools("read_filexyz", KNOWN), None);
+        assert_eq!(detect_concatenated_tools("read_fileedit_filejunk", KNOWN), None);
+        // detect_repeated_tool stays homogeneous-only (returns None for heterogeneous).
+        assert_eq!(detect_repeated_tool("read_fileedit_file", KNOWN), None);
+    }
+
+    #[test]
+    fn heterogeneous_concatenation_yields_distinct_hint() {
+        // B3/Fix6: the rejection names the distinct calls the model tried to fuse.
+        let parts = detect_concatenated_tools("read_fileedit_file", KNOWN).unwrap();
+        let hint = concatenated_call_hint("read_fileedit_file", &parts);
+        assert!(hint.contains("2 tool calls"), "{hint}");
+        assert!(hint.contains("read_file + edit_file"), "{hint}");
+        assert!(hint.contains("SEPARATE"), "{hint}");
+    }
+
+    #[test]
+    fn split_rejects_partial_parse_with_trailing_garbage() {
+        // B3/Fix3: 3 valid + trailing garbage must NOT silently truncate to 3 (dropping the
+        // model's intended 4th call). Strict parse returns None → caller falls through to the
+        // structured retry hint instead of a partial split.
+        let partial = r#"{"path":"a.py"}{"path":"b.py"}{"path":"c.py"}{garbage}"#;
+        assert!(split_concatenated_args(partial).is_none());
+        // Mid-stream garbage likewise rejects the whole blob.
+        assert!(split_concatenated_args(r#"{"path":"a.py"}broken{"path":"b.py"}"#).is_none());
+        // A clean 4-object blob still splits fine.
+        assert_eq!(
+            split_concatenated_args(r#"{"path":"a"}{"path":"b"}{"path":"c"}{"path":"d"}"#)
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     #[test]
@@ -1563,5 +1723,60 @@ mod tests {
             resolve_in_workspace(ws, "src/a.py").unwrap(),
             PathBuf::from("/ws/src/a.py")
         );
+    }
+
+    // ---- B4: ACI polish helpers ----
+
+    #[test]
+    fn render_line_window_whole_file_when_no_limit() {
+        // No limit ⇒ identical to the legacy whole-file numbered render (backward compatible).
+        let content = "alpha\nbeta\ngamma";
+        let (start, end, body) = render_line_window(content, 1, None);
+        assert_eq!(start, 0);
+        assert_eq!(end, 3);
+        assert_eq!(body, "   1  alpha\n   2  beta\n   3  gamma");
+    }
+
+    #[test]
+    fn render_line_window_pages_by_offset_and_limit() {
+        // B4a: a 5-line file read with offset=2, limit=2 shows lines 2-3 only and the indices
+        // let the caller name offset=4 as the next page (no re-read of the whole file).
+        let content = "l1\nl2\nl3\nl4\nl5";
+        let (start, end, body) = render_line_window(content, 2, Some(2));
+        assert_eq!(start, 1);
+        assert_eq!(end, 3);
+        assert_eq!(body, "   2  l2\n   3  l3");
+        // offset past EOF ⇒ empty window, no panic.
+        let (s, e, b) = render_line_window(content, 99, Some(5));
+        assert_eq!(s, 5);
+        assert_eq!(e, 5);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn cap_match_line_bounds_width_char_safe() {
+        // B4b: short lines pass through trimmed; long lines cap at the limit + ellipsis.
+        assert_eq!(cap_match_line("  hi  ", 200), "hi");
+        let long = "x".repeat(500);
+        let capped = cap_match_line(&long, 200);
+        assert_eq!(capped.chars().count(), 201); // 200 + ellipsis
+        assert!(capped.ends_with('…'));
+        // Multi-byte safe — a cut never lands inside a multi-byte char.
+        let mb = "é".repeat(300); // each é is 2 bytes
+        let capped_mb = cap_match_line(&mb, 10);
+        assert_eq!(capped_mb.chars().count(), 11);
+    }
+
+    #[test]
+    fn format_run_body_makes_empty_success_explicit() {
+        // B4c: exit 0 + no stdout/stderr → explicit message (was an empty stdout/stderr block).
+        assert_eq!(
+            format_run_body(0, "", ""),
+            "exit=0\n(command succeeded with no output)"
+        );
+        // Any output, or a non-zero exit, keeps the structured stdout/stderr rendering.
+        assert!(format_run_body(0, "ok", "").contains("--- stdout ---"));
+        assert!(format_run_body(1, "", "boom").contains("--- stderr ---"));
+        assert!(format_run_body(1, "", "boom").contains("exit=1"));
     }
 }
