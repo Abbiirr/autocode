@@ -80,17 +80,26 @@ pub fn execute_effect(
             // Wall-clock bound EVERY spawn: a model can easily produce (or "fix" into)
             // code that never terminates; without this a single infinite loop hangs the
             // whole harness. `timeout -k` SIGKILLs if SIGTERM is ignored.
-            let (prog, argv) = wrap_timeout(program, args, 25);
-            let out = sandbox
-                .run(
-                    &SandboxCommand {
-                        program: prog,
-                        args: argv,
-                        cwd: workspace.to_path_buf(),
-                    },
-                    &scope,
-                )
-                .map_err(|e| e.to_string())?;
+            let secs =
+                cmd_timeout_secs(std::env::var("AUTOCODE_CMD_TIMEOUT_SECS").ok().as_deref());
+            let (prog, argv) = wrap_timeout(program, args, secs);
+            let cmd = SandboxCommand {
+                program: prog,
+                args: argv,
+                cwd: workspace.to_path_buf(),
+            };
+            // The spawn blocks for up to the whole wall-clock bound. On the multi-thread
+            // runtime, tell tokio so the parked worker is backfilled instead of starving
+            // concurrent I/O (SSE readers, WS writers) for the duration; in sync or
+            // current-thread contexts run inline as before.
+            let run = || sandbox.run(&cmd, &scope);
+            let out = match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(run)
+                }
+                _ => run(),
+            }
+            .map_err(|e| e.to_string())?;
             Ok(json!({
                 "exit": out.status,
                 "stdout": String::from_utf8_lossy(&out.stdout),
@@ -106,6 +115,15 @@ fn path_target(req: &EffectRequest) -> Result<PathBuf, String> {
         EffectTarget::Path(p) => Ok(p.clone()),
         _ => Err("effect needs a path target".into()),
     }
+}
+
+/// Wall-clock bound for spawned commands, in seconds. Default 25 keeps a stuck process from
+/// hanging a whole turn; `AUTOCODE_CMD_TIMEOUT_SECS` raises it for real build/test suites.
+/// Floored at 5 so a typo cannot make every command fail instantly. Pure for unit-testability.
+fn cmd_timeout_secs(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.max(5))
+        .unwrap_or(25)
 }
 
 /// Wrap `program args…` in `timeout -k 5 <secs> program args…` if `timeout(1)` is available,
@@ -276,5 +294,18 @@ impl ToolCtx for AutoCtx<'_> {
 
     fn cwd(&self) -> &Path {
         self.workspace
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_timeout_defaults_floors_and_overrides() {
+        assert_eq!(cmd_timeout_secs(None), 25);
+        assert_eq!(cmd_timeout_secs(Some("garbage")), 25);
+        assert_eq!(cmd_timeout_secs(Some("300")), 300);
+        assert_eq!(cmd_timeout_secs(Some("1")), 5);
     }
 }

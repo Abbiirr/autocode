@@ -54,7 +54,7 @@ impl McpServe {
     }
 
     fn tool_list(&self) -> Value {
-        let tools: Vec<Value> = self
+        let mut tools: Vec<Value> = self
             .tools
             .iter()
             .map(|t| {
@@ -66,7 +66,94 @@ impl McpServe {
                 })
             })
             .collect();
+        // The delegation surface: "autocode as a tool" rather than only autocode's tools as
+        // tools — a host agent hands over a whole task and gets a verified run report back.
+        tools.push(json!({
+            "name": "autocode_run",
+            "description": "Delegate a complete coding task to the autocode agent. It plans, \
+                edits and verifies inside the workspace using its own model gateway (deterministic \
+                edit compiler, effect banding, hash-chained event trace, honest verify signal) and \
+                returns a run report: final answer, edits applied, commands run, verification \
+                status. Requires LITELLM_MASTER_KEY (any OpenAI-compatible endpoint; \
+                LITELLM_BASE_URL defaults to http://localhost:4000).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "The complete coding task, with enough context to act on" },
+                    "model": { "type": "string", "description": "Gateway model id or config alias (default: the workspace config's model)" },
+                    "rounds": { "type": "integer", "description": "Max agent rounds, 1-100 (default: config)" }
+                },
+                "required": ["task"]
+            },
+        }));
         json!({ "tools": tools })
+    }
+
+    /// `autocode_run`: build a fresh agent on a fresh session in this workspace and drive the
+    /// whole task. Mirrors what `subagent.rs` does natively; errors come back as tool errors,
+    /// never as a dead server.
+    async fn run_task(&self, args: &Value) -> (String, bool) {
+        let Some(task) = args
+            .get("task")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return ("autocode_run needs a non-empty `task` string".into(), true);
+        };
+        let gateway = match crate::gateway::Gateway::from_env() {
+            Ok(g) => g,
+            Err(e) => {
+                return (
+                    format!(
+                        "gateway not configured: {e}. autocode_run needs an OpenAI-compatible \
+                         endpoint: set LITELLM_MASTER_KEY (API key) and optionally \
+                         LITELLM_BASE_URL (default http://localhost:4000)."
+                    ),
+                    true,
+                );
+            }
+        };
+        let cfg = crate::config::Config::load(&self.workspace);
+        let model = cfg.resolve(args.get("model").and_then(Value::as_str).unwrap_or(&cfg.model));
+        let rounds = args
+            .get("rounds")
+            .and_then(Value::as_u64)
+            .map(|r| (r as u32).clamp(1, 100))
+            .unwrap_or(cfg.rounds);
+        // A fresh session per delegated task: each run is its own hash-chained trace.
+        let session = match crate::open_store(&self.workspace)
+            .and_then(|store| crate::new_session_cfg(&store, &cfg))
+        {
+            Ok(s) => s,
+            Err(e) => return (format!("session store error: {e}"), true),
+        };
+        let mut agent = crate::agent::Agent::build(
+            crate::agent::Profile::Autocode,
+            model,
+            &self.workspace,
+            gateway,
+            session,
+            cfg.policy(&self.workspace),
+            Arc::clone(&self.sandbox),
+            rounds,
+        );
+        agent.set_verify_commands(cfg.verify.clone());
+        let report = agent.run(task).await;
+        let is_error = report.error.is_some();
+        let verified = match report.verified {
+            Some(true) => "verified (a verification command succeeded)",
+            Some(false) => "NOT verified (edits made but no successful verification command)",
+            None => "n/a (no edits)",
+        };
+        let mut out = format!(
+            "rounds: {} · edits: {} · commands: {} · {}\n",
+            report.rounds, report.edits, report.commands, verified
+        );
+        if let Some(e) = &report.error {
+            out.push_str(&format!("error: {e}\n"));
+        }
+        out.push_str(&report.final_text);
+        (out.trim().to_string(), is_error)
     }
 
     /// Dispatch a tool call through the SAME AutoCtx path native calls use — the kernel bands
@@ -125,8 +212,23 @@ impl McpServe {
         (text, is_error)
     }
 
+    /// Handle one JSON-RPC line. Returns the serialized response, or an EMPTY string when the
+    /// line was a notification (id-less request) — JSON-RPC 2.0 forbids replying to those, and
+    /// clients (Claude Code sends `notifications/initialized` on every session) drop or log a
+    /// spurious reply frame as a server bug.
     pub async fn handle_line(&self, line: &str) -> String {
-        let req: JsonRpcRequest = match serde_json::from_str(line) {
+        // Pre-parse: a valid request object with a `method` but no `id` is a notification.
+        let raw: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                return serde_json::to_string(&err(Value::Null, -32700, &format!("parse: {e}")))
+                    .unwrap_or_default();
+            }
+        };
+        if raw.get("method").is_some() && raw.get("id").is_none() {
+            return String::new();
+        }
+        let req: JsonRpcRequest = match serde_json::from_value(raw) {
             Ok(r) => r,
             Err(e) => {
                 return serde_json::to_string(&err(Value::Null, -32700, &format!("parse: {e}")))
@@ -135,14 +237,32 @@ impl McpServe {
         };
         let id = req.id.clone();
         let resp = match req.method.as_str() {
-            "initialize" => ok(
-                id,
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "autocode", "version": "0.1.0" },
-                }),
-            ),
+            "initialize" => {
+                // Echo the client's requested protocol version when we support it; a client
+                // aborts the connection on a version it did not ask for and cannot handle.
+                let requested = req
+                    .params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(PROTOCOL_VERSION);
+                const SUPPORTED: &[&str] =
+                    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+                let version = if SUPPORTED.contains(&requested) {
+                    requested
+                } else {
+                    PROTOCOL_VERSION
+                };
+                ok(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "autocode", "version": "0.1.0" },
+                    }),
+                )
+            }
+            // Spec: every server answers ping with an empty result.
+            "ping" => ok(id, json!({})),
             "tools/list" => ok(id, self.tool_list()),
             "tools/call" => {
                 let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -151,7 +271,11 @@ impl McpServe {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let (text, is_error) = self.call(name, args).await;
+                let (text, is_error) = if name == "autocode_run" {
+                    self.run_task(&args).await
+                } else {
+                    self.call(name, args).await
+                };
                 ok(
                     id,
                     json!({
@@ -175,6 +299,10 @@ impl McpServe {
                 continue;
             }
             let resp = self.handle_line(&line).await;
+            // Empty = the line was a notification; JSON-RPC forbids replying to those.
+            if resp.is_empty() {
+                continue;
+            }
             stdout.write_all(resp.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -277,6 +405,54 @@ mod tests {
         // The call emitted events onto the hash-chained log (trace parity).
         assert!(serve.session().read_all().unwrap().len() >= 2);
         assert!(serve.session().verify().is_ok());
+    }
+
+    #[tokio::test]
+    async fn notifications_get_no_reply_and_ping_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let serve = build(dir.path()).unwrap();
+        // JSON-RPC 2.0: never reply to an id-less notification.
+        let resp = serve
+            .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
+        assert!(resp.is_empty(), "notification must get no reply, got: {resp}");
+        // ping answers with an empty result, not method-not-found.
+        let resp = serve
+            .handle_line(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#)
+            .await;
+        assert!(resp.contains("\"result\""), "ping must succeed, got: {resp}");
+        assert!(!resp.contains("method not found"));
+    }
+
+    #[tokio::test]
+    async fn initialize_echoes_supported_client_protocol_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let serve = build(dir.path()).unwrap();
+        let resp = serve
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#)
+            .await;
+        assert!(resp.contains("\"2025-06-18\""), "must echo a supported requested version, got: {resp}");
+        // An unknown version falls back to our pinned one rather than parroting it.
+        let resp = serve
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#)
+            .await;
+        assert!(!resp.contains("1999-01-01"), "unknown version must not be echoed, got: {resp}");
+    }
+
+    #[tokio::test]
+    async fn autocode_run_is_listed_and_fails_cleanly_without_a_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let serve = build(dir.path()).unwrap();
+        let list = serve
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await;
+        assert!(list.contains("autocode_run"), "delegation tool must be listed");
+        // Missing task arg is a tool error, not a crash.
+        let resp = serve
+            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"autocode_run","arguments":{}}}"#)
+            .await;
+        assert!(resp.contains("\"isError\":true"), "got: {resp}");
+        assert!(resp.contains("task"), "error must name the missing arg, got: {resp}");
     }
 
     #[test]

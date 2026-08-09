@@ -102,6 +102,7 @@ struct Inner {
 impl Inner {
     /// Serialize + enqueue one outbound frame; `Err` iff the writer task is gone (socket dead).
     fn write(&self, frame: Value) -> Result<(), DriverError> {
+        crate::debuglog::record("sdk-codex", "rpc_out", &frame);
         self.out.send(frame.to_string()).map_err(|_| DriverError::Closed)
     }
 
@@ -401,6 +402,9 @@ where
     tokio::spawn(async move {
         let mut lines = reader.lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            // Logged BEFORE the parse: a frame we cannot parse is exactly the integration bug
+            // worth having on disk, and the `continue` below would otherwise discard it silently.
+            crate::debuglog::record("sdk-codex", "rpc_in", &json!(line));
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };

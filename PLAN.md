@@ -9,15 +9,16 @@ coding-benchmarks/bench/HARNESS-UPGRADE-PLAN.md (§1 protocol, §3 ranked backlo
 coding-benchmarks/bench/B3-QWEN-PARSER-AUDIT.md (implemented 07-21) ·
 coding-benchmarks/bench/NATIVE-FAILURE-ANALYSIS.md (cluster taxonomy).
 
-## STATUS 2026-07-23 — read this first
-- ALL implementation is DONE (2026-07-21): B5 eviction + B3 six parser fixes + B4 ACI
-  bundle landed, 172 root tests green, frozen as coding-benchmarks/artifacts/bin/
-  autocode-b5 / -b3 / -b4 (cumulative: b3 ⊇ b5, b4 ⊇ b3+b5 — frozen sequentially from
-  the same tree). Do NOT re-implement; phases 2-4 are MEASUREMENT-ONLY.
-- 07-22 N0 attempt (run_id N0-4d-merged-coding-20260722) died at 3/24 on gateway 504s
-  (coding's thinking backend exceeded litellm stream_timeout:90 on long turns).
-  USER DECISION 2026-07-23: assume `coding` is now stable, including long turns —
-  rerun the ladder fresh. That partial N0 is 504-poisoned; never extend it.
+## STATUS 2026-07-25 — read this first
+- ALL implementation is DONE (2026-07-21). Frozen: autocode-4d-merged, -b5, -b3, -b4.
+  Phases 2-4 are MEASUREMENT-ONLY.
+- **Phase 1 (N0 baseline) COMPLETED 2026-07-25: merged 18/24** across 4 clean-run passes
+  (run_ids N0-4d-merged-coding-20260723-r2, N0-4d-fixup-20260723, N0-4d-final-20260725,
+  N0-4d-last4-20260725). Every task got an honest non-infra attempt. 18 PASS, 6 FAIL.
+  Hazards: cron (:13/:43) + thermal gate (82°C) cause cascading preflight exit-4 on every
+  pass (6-12 consecutive tasks per cycle). Mitigation: re-run until gate window passes.
+- N0 baseline = 18/24 weekly (same pin: BENCH_CHAT_MODEL=coding, serial, pass@3).
+  Phase 2 (B5) starts now.
 - Phase 6 opencode model policy fixed by user 2026-07-23 (see Phase 6).
 
 ## Ground rules (violations invalidated 3 runs the week of 07-20)

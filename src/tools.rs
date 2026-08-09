@@ -40,6 +40,16 @@ pub fn new_work() -> Work {
     Arc::new(Mutex::new(WorkState::default()))
 }
 
+/// Cap what the work set retains per file. The cache only feeds the read-before-edit gate
+/// (key presence) and cosmetic diff stats — edits always re-read disk — so keeping an empty
+/// body for a huge file loses nothing that matters, and stops one giant read from staying
+/// resident for the rest of the run.
+const MAX_CACHED_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+fn cacheable(content: String) -> String {
+    if content.len() > MAX_CACHED_FILE_BYTES { String::new() } else { content }
+}
+
 // --------------------------------------------------------------------------------------
 // The edit compiler (pure, deterministic — the anti-hallucination core).
 // --------------------------------------------------------------------------------------
@@ -724,7 +734,7 @@ impl Tool for ReadFile {
                     .lock()
                     .unwrap()
                     .read_files
-                    .insert(abs.clone(), content.clone());
+                    .insert(abs.clone(), cacheable(content.clone()));
                 let (start, end, numbered) = render_line_window(&content, offset, limit);
                 let total = content.lines().count();
                 let mut header = format!("read {path} ({total} lines)");
@@ -979,7 +989,7 @@ impl Tool for EditFile {
         write_req.params = json!({ "content": new_full });
         match ctx.emit_effect(write_req) {
             EffectOutcome::Executed { .. } => {
-                self.work.lock().unwrap().read_files.insert(abs, new_full);
+                self.work.lock().unwrap().read_files.insert(abs, cacheable(new_full));
                 Ok(ToolOutcome::text(
                     format!("edited {path}"),
                     "applied 1 replacement".to_string(),
@@ -1057,7 +1067,7 @@ impl Tool for WriteFile {
                     .lock()
                     .unwrap()
                     .read_files
-                    .insert(abs, content.to_string());
+                    .insert(abs, cacheable(content.to_string()));
                 Ok(ToolOutcome::text(
                     format!("wrote {path} ({} bytes)", content.len()),
                     String::new(),

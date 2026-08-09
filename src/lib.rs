@@ -18,6 +18,7 @@ pub mod agentd;
 pub mod bench;
 pub mod config;
 pub mod context;
+pub mod debuglog;
 pub mod exec;
 pub mod gateway;
 pub mod hooks;

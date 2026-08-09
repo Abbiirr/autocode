@@ -138,6 +138,15 @@ impl Inner {
     /// for a `204 No Content` — every mutating endpoint this driver calls except session-create
     /// uses it). A non-2xx status is NOT itself an `Err` here; callers decide how to react.
     async fn call(&self, req: reqwest::RequestBuilder) -> Result<(StatusCode, Value), DriverError> {
+        // Log the outbound request before it is consumed by `send()`; `try_clone` fails only for
+        // streaming bodies, which this driver never sends.
+        if let Some(r) = req.try_clone().and_then(|r| r.build().ok()) {
+            crate::debuglog::record(
+                "sdk-opencode",
+                "http_out",
+                &json!({"method": r.method().as_str(), "url": r.url().as_str()}),
+            );
+        }
         let resp = tokio::time::timeout(REQUEST_TIMEOUT, req.send())
             .await
             .map_err(|_| DriverError::Timeout)?
@@ -151,6 +160,11 @@ impl Inner {
                 .map_err(|_| DriverError::Timeout)?
                 .unwrap_or(Value::Null)
         };
+        crate::debuglog::record(
+            "sdk-opencode",
+            "http_in",
+            &json!({"status": status.as_u16(), "body": v}),
+        );
         Ok((status, v))
     }
 }
@@ -451,6 +465,9 @@ fn spawn_sse_reader(inner: Arc<Inner>, resp: reqwest::Response) -> JoinHandle<()
         while let Some(item) = stream.next().await {
             let Ok(bytes) = item else { break };
             for raw in buf.push(&bytes) {
+                // Before the parse and before the session filter below: frames dropped for either
+                // reason are precisely what a missed-completion investigation needs to see.
+                crate::debuglog::record("sdk-opencode", "sse", &json!(raw));
                 let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
                 let Some(kind) = v.get("type").and_then(Value::as_str).map(str::to_string) else {
                     continue;

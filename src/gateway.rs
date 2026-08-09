@@ -55,10 +55,15 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(base: impl Into<String>, key: impl Into<String>) -> Self {
-        // A per-request timeout is mandatory: without it a hung gateway connection stalls the
-        // whole run forever (the network analogue of an unbounded child process).
+        // Bounding requests is mandatory: without it a hung gateway connection stalls the whole
+        // run forever (the network analogue of an unbounded child process). But the bound must
+        // NOT be a client-wide total deadline — that covers body consumption too, and a slow
+        // local model legitimately streams valid chunks for far longer than any sane total
+        // (measured: 13/18 local-lane failures died at exactly the old 120 s total while still
+        // streaming). So: connection setup is bounded here; the non-streaming path keeps a
+        // per-request total; the streaming path bounds *idle time between bytes* instead.
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();
         Self {
@@ -163,6 +168,7 @@ impl Gateway {
         max_tokens: u32,
     ) -> anyhow::Result<ChatResult> {
         let body = self.build_body(model, messages, tools, max_tokens, false);
+        wire_log("req", model, &body);
         let url = self.completions_url();
         // Retry transient failures (429 / 5xx / transport) with backoff so concurrent
         // benchmark load is measured fairly, not as spurious harness failures.
@@ -175,6 +181,7 @@ impl Gateway {
             let sent = self
                 .client
                 .post(&url)
+                .timeout(std::time::Duration::from_secs(120))
                 .bearer_auth(&self.key)
                 .json(&body)
                 .send()
@@ -194,6 +201,7 @@ impl Gateway {
                     continue;
                 }
             };
+            wire_log("resp", model, &raw);
             if status.is_success() {
                 return parse_response(&raw);
             }
@@ -209,6 +217,42 @@ impl Gateway {
             }
         }
         anyhow::bail!("gateway failed after retries: {last_err}")
+    }
+
+    /// One cheap, non-retried routability probe for a model id the gateway's `/v1/models` does
+    /// not enumerate. `Err(msg)` ONLY on a definitive non-429 4xx (the gateway itself refused
+    /// the model) — transport failures, 5xx and timeouts all return `Ok(())`, preserving the
+    /// advisory stance: a blip must never block a switch the gateway might route fine.
+    pub async fn probe_model(&self, model: &str) -> Result<(), String> {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "ok"}],
+            "max_tokens": 1,
+        });
+        let sent = self
+            .client
+            .post(self.completions_url())
+            .timeout(std::time::Duration::from_secs(20))
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await;
+        let Ok(resp) = sent else { return Ok(()) };
+        let status = resp.status();
+        if status.is_client_error() && status.as_u16() != 429 {
+            let raw = resp.text().await.unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| raw.chars().take(200).collect());
+            return Err(format!("HTTP {status}: {msg}"));
+        }
+        Ok(())
     }
 
     /// Streaming variant of [`Gateway::chat`]: sets `stream:true`, parses the SSE `data:` deltas
@@ -229,20 +273,31 @@ impl Gateway {
     ) -> anyhow::Result<ChatResult> {
         use futures::StreamExt;
         let body = self.build_body(model, messages, tools, max_tokens, true);
+        wire_log("req", model, &body);
         let url = self.completions_url();
+        let idle = std::time::Duration::from_secs(stream_idle_secs(
+            std::env::var("AUTOCODE_STREAM_IDLE_SECS").ok().as_deref(),
+        ));
         let mut last_err = String::new();
         for attempt in 0..5u32 {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(400 * (1 << (attempt - 1))))
                     .await;
             }
-            let sent = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.key)
-                .json(&body)
-                .send()
-                .await;
+            // The send future resolves at response *headers*; bound it separately from body
+            // consumption (see the idle deadline below for the body).
+            let sent = match tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                self.client.post(&url).bearer_auth(&self.key).json(&body).send(),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    last_err = "transport: timed out waiting for response headers".into();
+                    continue;
+                }
+            };
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) => {
@@ -253,6 +308,7 @@ impl Gateway {
             let status = resp.status();
             if !status.is_success() {
                 let raw = resp.text().await.unwrap_or_default();
+                wire_log("err", model, &json!({"status": status.as_u16(), "body": raw}));
                 let msg = serde_json::from_str::<Value>(&raw)
                     .ok()
                     .and_then(|v| {
@@ -272,11 +328,29 @@ impl Gateway {
             // already have been emitted).
             let mut state = StreamState::new();
             let mut stream = resp.bytes_stream();
-            while let Some(item) = stream.next().await {
+            loop {
+                // Idle deadline, not a total one: the timer resets on every received byte, so
+                // a model that keeps streaming is never cut off, while a dead connection or a
+                // stalled backend still fails in bounded time.
+                let item = match tokio::time::timeout(idle, stream.next()).await {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(_) => anyhow::bail!(
+                        "gateway stream idle for {}s with no bytes (model stalled or connection lost)",
+                        idle.as_secs()
+                    ),
+                };
                 let bytes = item?;
+                wire_log("chunk", model, &json!(String::from_utf8_lossy(&bytes)));
                 for d in state.push(&bytes) {
                     on_delta(d);
                 }
+            }
+            if state.overflowed() {
+                anyhow::bail!(
+                    "gateway stream carried a line over {} bytes without a newline (not an SSE body?)",
+                    MAX_SSE_LINE
+                );
             }
             // A stream ending without the `[DONE]` sentinel or any finish_reason is a truncated
             // response (proxy drop presenting as clean EOF) — success here could hand partial
@@ -301,6 +375,32 @@ fn temperature_override(raw: Option<&str>) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Streaming idle deadline in seconds: how long the stream may go with NO bytes before the
+/// turn is declared dead. Default 300 — cold local backends can spend minutes in prompt
+/// processing before the first chunk, and every request the old 120 s *total* deadline let
+/// through also passes a 300 s idle deadline. `AUTOCODE_STREAM_IDLE_SECS` overrides, floored
+/// at 10 so a typo cannot make every stream fail instantly. Pure for unit-testability.
+fn stream_idle_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.max(10))
+        .unwrap_or(300)
+}
+
+/// Longest tolerated SSE line. Real frames top out around a few hundred KB even for a whole
+/// response in one frame; a body that exceeds this without a newline is not an SSE stream.
+const MAX_SSE_LINE: usize = 8 * 1024 * 1024;
+
+/// Record one raw model-traffic record. ON BY DEFAULT — see [`crate::debuglog`] for the layout
+/// and the off switch.
+///
+/// This is the only place the *unparsed* model traffic is observable: request bodies, every SSE
+/// chunk verbatim (so `reasoning_content`, tool-call fragments and the terminal usage frame are
+/// all preserved even though the parser above only keeps text + tool calls), and error bodies.
+/// Benchmark runs pair it with the kernel event stream to reconstruct a turn token by token.
+fn wire_log(dir: &str, model: &str, payload: &Value) {
+    crate::debuglog::record("gateway", dir, &json!({"model": model, "body": payload}));
+}
+
 /// A single incremental delta surfaced by the SSE parser. `Text` is renderable live;
 /// `ToolCall` fragments accumulate into the final `ChatResult` but are NOT surfaced as
 /// live `model_chunk` events (see [`Gateway::chat_stream`] scope note).
@@ -319,6 +419,11 @@ pub enum StreamDelta {
 #[derive(Default)]
 pub struct StreamState {
     buf: Vec<u8>,
+    /// Bytes of `buf` already scanned for a newline — keeps repeated pushes of a long
+    /// partial line linear instead of quadratic.
+    scan_from: usize,
+    /// Set when a single line exceeded [`MAX_SSE_LINE`]; the stream is not usable SSE.
+    overflowed: bool,
     text: String,
     tool_calls: Vec<ToolCall>,
     input_tokens: u32,
@@ -343,14 +448,26 @@ impl StreamState {
         self.finish.is_empty()
     }
 
+    /// True when a single buffered line blew past [`MAX_SSE_LINE`] — the body is not SSE
+    /// (or is hostile) and the caller should fail the stream rather than trust the parse.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     /// Feed a raw byte chunk (as received off the socket). Returns the deltas parsed from the
     /// complete SSE `data:` lines this chunk completed; an incomplete trailing line is buffered
     /// for the next call.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<StreamDelta> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+        loop {
+            let Some(rel) = self.buf[self.scan_from..].iter().position(|&b| b == b'\n') else {
+                self.scan_from = self.buf.len();
+                break;
+            };
+            let pos = self.scan_from + rel;
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.scan_from = 0;
             let line = String::from_utf8_lossy(&line);
             let line = line.trim();
             let Some(data) = line.strip_prefix("data:") else {
@@ -364,6 +481,13 @@ impl StreamState {
             if let Ok(v) = serde_json::from_str::<Value>(data) {
                 self.ingest(&v, &mut out);
             }
+        }
+        // A "line" that never terminates is not SSE — cap it instead of buffering the whole
+        // body (a proxy answering a stream:true request with one giant JSON body, or garbage).
+        if self.buf.len() > MAX_SSE_LINE {
+            self.buf.clear();
+            self.scan_from = 0;
+            self.overflowed = true;
         }
         out
     }
@@ -395,7 +519,16 @@ impl StreamState {
         }
         if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
-                let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                // Indices arrive 0,1,2,… in well-formed streams; tolerate modest sparseness
+                // (some emulators skip indices) but clamp absurd jumps so one malformed frame
+                // ("index": 1e11) cannot force an unbounded allocation. A clamped index appends
+                // a fresh slot, which the collision guard below already handles correctly.
+                let raw_index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let index = if raw_index > self.tool_calls.len() + 32 {
+                    self.tool_calls.len()
+                } else {
+                    raw_index
+                };
                 while self.tool_calls.len() <= index {
                     self.tool_calls.push(ToolCall {
                         id: String::new(),
@@ -715,6 +848,46 @@ mod tests {
         assert_eq!(r.tool_calls[1].arguments, "{\"path\":\"b.py\"}");
         assert_eq!(r.tool_calls[0].name, "read_file");
         assert_eq!(r.tool_calls[1].name, "read_file");
+    }
+
+    #[test]
+    fn stream_idle_secs_defaults_floors_and_overrides() {
+        assert_eq!(stream_idle_secs(None), 300);
+        assert_eq!(stream_idle_secs(Some("garbage")), 300);
+        assert_eq!(stream_idle_secs(Some("600")), 600);
+        // Floor: a typo ("1") must not make every stream die instantly.
+        assert_eq!(stream_idle_secs(Some("1")), 10);
+    }
+
+    #[test]
+    fn stream_caps_a_neverending_line_instead_of_buffering_it() {
+        // A stream:true request answered with one giant newline-free body must not buffer
+        // unboundedly; it flags overflow and the caller fails the stream.
+        let mut st = StreamState::new();
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..9 {
+            assert!(st.push(&chunk).is_empty());
+        }
+        assert!(st.overflowed());
+        assert!(st.buf.is_empty(), "overflowed buffer must be released");
+        // Well-formed lines still cap-check cleanly (no overflow flagged).
+        let mut ok = StreamState::new();
+        ok.push(text_sse().as_bytes());
+        assert!(!ok.overflowed());
+    }
+
+    #[test]
+    fn stream_clamps_absurd_tool_call_index() {
+        // One malformed frame with a huge index must not allocate 100 G slots — it clamps to
+        // an append, and the call still comes out whole.
+        let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":100000000000,\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"}}]}}]}\n\
+                   data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\
+                   data: [DONE]\n";
+        let mut st = StreamState::new();
+        st.push(sse.as_bytes());
+        let r = st.into_result();
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].name, "read_file");
     }
 
     #[test]

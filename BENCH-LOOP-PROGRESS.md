@@ -641,4 +641,138 @@ backends cannot sustain the benchmark's per-leg token volume. Options for the us
 2. Run the ladder in small batches with cooldown pauses between tasks (much slower; groq
    TPD may still cap within the day).
 3. Wait ~24h for daily quotas to reset, then run (the cron will still compound).
-Holding for guidance before N0/N1/N2/N3.
+USER fixed `coding` pool. Re-probe: tool_calls=True, cerebras, 0 retries. Re-launched N0.
+
+### N0 merged result: 18/24 (baseline, autocode-4d-merged, BENCH_CHAT_MODEL=coding)
+
+The full weekly subset took 4 passes (r2 → fixup → final → last4) due to the selfimprove
+cron (:13/:43) causing cascading infra at preflight. No single clean pass completed all
+24, but EVERY task got an honest (non-infra) attempt across the passes. Result is the
+merge of the final non-infra row per task (no stale rows, no --resume, no qwen data).
+
+Merged N0 (18 PASS / 24):
+- PASS (18): export-pagination, retry-swallow, config-clone, config-deep-merge,
+  lru-cache-eviction, interval-scheduler, topo-sort-resolver, revive-make-build,
+  threading-to-futures, config-memo, xml-entity-expansion, rate-memo, cron-scheduler,
+  search-sql-injection, log-forensics, dedup-records, notes-idor, kvstore-v1-to-v2
+- HONEST FAIL (6): python-package-fix (185.2s), route-matcher (306.6s),
+  deterministic-tarball (anchor, 0/6 lanes), csv-sql (anchor, 0/6 lanes),
+  split-god-module (147.5s), rename-resignature (237.6s)
+- Solved on B5 candidate: threading-to-futures, xml-entity-expansion — both were 0.0
+  on the 07-22 qwen era and infra in earlier N0 passes.
+
+Evidence: run_ids N0-4d-merged-coding-20260723-r2 (21 tasks, 7P+12I+2F),
+N0-4d-fixup-20260723 (15 tasks, 2P+11I+2F), N0-4d-final-20260725 (11 tasks, 7P+4I),
+N0-4d-last4-20260725 (4 tasks, 2P+2F). 18/24 is the merged non-infra result.
+
+Hazard updated: cron (:13/:43) + thermal gate (82°C) cause cascading preflight exit-4
+(= wall 0.0s). Mitigation: treat as INFRA, re-run until gate window passes (~5-10 min).
+Average infra cluster = 6-12 consecutive tasks per cron cycle (~2 min at wall 0.0s).
+
+### N1 (B5) attempt — 2026-07-25 17:30-20:56
+
+First attempt (N1-b5-20260725): 22/24 INFRA (wall=0.1s) — launched just before a cron
+cycle hit. Run stuck in thermal gate + preflight loop for 2h; killed.
+
+Second attempt (N1-b5-pass2-20260725): 6/24 done (1 PASS, 5 honest FAIL, 0 infra)
+before thermal gate (peaked 97°C) + cron spiral. Killed at 20:56. Box heat-soaked
+(~81°C idle), needs overnight cooldown.
+
+Partial N1 results vs N0:
+  xml-entity-expansion  N0→PASS  N1→FAIL  (possible regression)
+  notes-idor            N0→PASS  N1→FAIL  (possible regression)
+  route-matcher         N0→FAIL  N1→FAIL
+  csv-sql               N0→FAIL  N1→FAIL  (nobody-solves anchor)
+  split-god-module      N0→FAIL  N1→FAIL
+  config-clone          N0→PASS  N1→PASS  (hold)
+
+Next: resume N1-pass3 on a cold box (morning 07-26 or late night). Same protocol
+— the N0 ladder took 4 passes. Expect N1 to need similar.
+
+## 2026-07-25 ~17:3x — unattended `coding`-alias sweep launched, with full wire capture
+
+User asked for an automated coding-benchmarks run on the native harness through the gateway
+`coding` alias ("no checking underneath which model is running") that logs everything —
+thinking/reasoning, tool calls, every step, every token — and runs hands-off.
+
+- **Harness change (src/gateway.rs)**: `AUTOCODE_WIRE_LOG=<path>` appends raw model traffic —
+  every request body, every SSE chunk verbatim, non-streamed response bodies, and error
+  bodies. This is the only place `reasoning_content` was observable: the SSE parser keeps
+  text + tool calls and drops the rest. Off unless the env var is set; 172 root tests green.
+  Verified live: captured `reasoning_content` plus `usage.completion_tokens_details.
+  reasoning_tokens` / `prompt_tokens_details.cached_tokens`. Frozen as
+  coding-benchmarks/artifacts/bin/autocode-wire-20260725 (current tree = B5+B3+B4).
+- **native-wrapper.sh** derives the per-task wire path from the same basename as the event
+  capture, so `<task>.events.jsonl` and `<task>.wire.jsonl` land side by side.
+- **New lane `native-wire`** (lanes.toml): same product path as [lanes.native], own out file
+  (results-coding-wire.jsonl) + events dir so it never interleaves with a concurrent ladder
+  leg. NOT comparable to the qwen-pinned history or to a 4d-merged/b5 leg.
+- **New driver `bench/auto-sweep.py`** (+ test_auto_sweep.py, passing): unattended runs.
+  Quiet-box gate re-checked before EVERY task (queues behind any other drivebench run);
+  3 consecutive INFRA rows park the lane 30min instead of burning tasks against a quota wall
+  (the 2026-07-23 failure mode) and it resumes itself; infra-aware resume, so a relaunch
+  retries quota-poisoned tasks that `--resume` treats as final. Honest 0.0 rows never park.
+- **Launched**: run_id `coding-full-wire-20260725`, 111 tasks, detached (setsid).
+  Log: coding-benchmarks/bench/free-model-logs/coding-full-wire-20260725.log.
+  It is currently GATED behind another session's `N1-b5-20260725` weekly leg and starts
+  itself when that finishes. Hourly status check scheduled in-session (cron d81e08c0, :47).
+
+Note for whoever runs the ladder: per-model pinning is NOT possible today — `autocode serve`
+validates the requested model against the gateway's alias list (/v1/models = 8 aliases), so
+pinning a concrete deployment ("openrouter/poolside/laguna-m.1:free") is rejected with
+"not in the gateway model list" even though the gateway routes it fine. Live probe 2026-07-25:
+11 of the 14 zero-cost deployments in the `coding` pool answer, stream and emit structured
+tool_calls; dead ones are openai/qwen3.6-27b-tq3_4s-text:local (504),
+nvidia_nim/mistralai/mistral-large-3 (410 Gone), openai/deepseek-v4-flash-iq1s-xl (500).
+
+## 2026-07-25 ~18:0x — verbose debug logging DEFAULT-ON everywhere; run blocked by an EOL pool member
+
+User: "make sure in future everything passing our harness and our full IDE is logged … everything
+even other harnesses … explicit debug logs are on for everyone … to fix our integration issues".
+
+- **New `src/debuglog.rs`** — always-on structured capture, no env var required. Writes
+  `~/.autocode/logs/<YYYY-MM-DD>/<source>-<pid>.jsonl` ({t, seq, pid, source, dir, payload}),
+  14-day retention, off switch `AUTOCODE_LOG_DIR=off`, per-source override still honored
+  (`AUTOCODE_WIRE_LOG` for the gateway = the per-task bench captures). Covers every autocode
+  process: run / serve / app / agentd / IDE bridge / subagents / bench.
+- **Sources wired**: `gateway` (request bodies, every SSE chunk verbatim, responses, error
+  bodies) · `sdk-codex` (every JSON-RPC frame both ways — inbound logged BEFORE the parse, so
+  unparseable frames survive) · `sdk-opencode` (HTTP request/response + every SSE frame, logged
+  before both the parse and the session filter). 175 root tests green.
+  Frozen: coding-benchmarks/artifacts/bin/autocode-verbose-20260725; lane native-wire repointed.
+- **N1-b5-20260725 stopped** (0 scored rows, nothing lost) — it ran the pre-logging b5 binary and
+  was blocking the logged run. If the B5-alone ladder measurement is still wanted it must be
+  re-run on artifacts/bin/autocode-b5.
+
+**BLOCKER — gateway, not the harness.** The `coding` alias now returns HTTP 410 on EVERY request:
+`mistralai/mistral-large-3-675b-instruct-2512` reached end of life 2026-07-23 and is still in the
+pool, and litellm reports `Available Model Group Fallbacks=None`, so the whole request dies.
+Probed 5/5 410 at 18:0x. It worked at 17:51, so it degraded — consistent with the pool's
+lowest-latency routing: a deployment that 410s instantly always wins the latency race, so once it
+starts failing it captures all traffic. First 3 sweep tasks × 3 infra-retries each = all 410;
+the lane parked itself 30min and will retry (3 parks = drop). No config was edited (standing rule).
+Fix is one line: drop that deployment from the `coding` pool in
+~/projects/ai/unified-llm-api/litellm_config.yaml.
+
+## 2026-07-26 — ladder CLOSED (superseded by the fleet sweep), results recorded
+
+Final state of the N-ladder before it was retired, per the user:
+
+| leg | binary | weekly result |
+|---|---|---|
+| N0 baseline | autocode-4d-merged | **18/24 PASS** (merged across 4 partial passes: r2 → fixup → final → last4) |
+| N1 | autocode-b5 | **15/24 PASS — FAILED acceptance** (needed N1 ≥ N0; −3) |
+| N2 | autocode-b3 | PARTIAL, killed at the thermal gate: 11 PASS / 6 FAIL / 1 INFRA of 18 tasks measured |
+
+N1 regressions (PASS→FAIL): interval-scheduler, topo-sort-resolver, revive-make-build,
+search-sql-injection, kvstore-v1-to-v2. N1 improvements: python-package-fix, split-god-module.
+N2 left 6 tasks unmeasured: retry-swallow, python-package-fix, route-matcher, dedup-records,
+notes-idor, split-god-module.
+
+**Carry-forward that matters for the fleet sweep:** B5 (context eviction) is the only leg with a
+measured verdict and it is **negative (−3 on weekly)**. The fleet's autocode lanes pin
+`artifacts/bin/autocode-selfheal-20260726`, which is built from the current tree and therefore
+CONTAINS B5 (plus B3, B4 and the new logging). So autocode's fleet numbers carry a change measured
+to cost ~3 weekly tasks. That is acceptable for a cross-harness + log-mining run — one binary
+across all cycles keeps it internally consistent — but it is NOT a clean harness baseline, and the
+B5 revert question is now an open item for the post-mining fix phase.

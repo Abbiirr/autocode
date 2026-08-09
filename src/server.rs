@@ -36,6 +36,10 @@ const ERR_GH_ABSENT: i64 = -32095;
 /// A model-switch request (`chat {model}` / `session.model.set`) naming a model the gateway does
 /// not offer — a *structured* refusal, never a silent fallback to the default. Distinct code so the
 /// IDE can surface "unknown model" inline on the picker instead of guessing a run failed.
+// Retained as the wire contract for a model-rejection error even though no path currently emits
+// one: model validation became advisory (decide_model), so the gateway now reports genuinely
+// missing models via the chat call's own structured error.
+#[allow(dead_code)]
 const ERR_BAD_MODEL: i64 = -32096;
 
 /// How long a `model.catalog` result is cached in-process before the gateway is re-probed.
@@ -670,16 +674,16 @@ async fn agent_dispatch(
             proxy(agent, tx, id, frame, |_| json!({ "accepted": true })).await
         }
         "agent.resize" => {
-            let cols = p.get("cols").and_then(Value::as_u64);
-            let rows = p.get("rows").and_then(Value::as_u64);
-            let valid = |n: Option<u64>| matches!(n, Some(v) if v > 0 && v <= 1000);
-            if !valid(cols) || !valid(rows) {
-                return respond_err(tx, id, ERR_UNKNOWN, "cols/rows must be integers in 1..=1000");
-            }
+            let dims = match (p.get("cols").and_then(Value::as_u64), p.get("rows").and_then(Value::as_u64)) {
+                (Some(c), Some(r)) if (1..=1000).contains(&c) && (1..=1000).contains(&r) => (c, r),
+                _ => {
+                    return respond_err(tx, id, ERR_UNKNOWN, "cols/rows must be integers in 1..=1000");
+                }
+            };
             let frame = command_frame(
                 "session.resize",
                 &sid(&p),
-                json!({ "cols": cols.unwrap(), "rows": rows.unwrap() }),
+                json!({ "cols": dims.0, "rows": dims.1 }),
             );
             proxy(agent, tx, id, frame, |_| json!({ "accepted": true })).await
         }
@@ -694,27 +698,57 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
     };
     let cfg = Config::load(&st.workspace);
     // Model selection with mid-session switching (half-1). Precedence, per turn:
-    //   1. explicit `model` param → validated against the live gateway list; on success it is
-    //      THIS turn's model AND becomes the sticky override so later turns inherit it. An
-    //      explicit-but-unavailable model is a STRUCTURED refusal (ERR_BAD_MODEL), never a silent
-    //      fall-through to the default.
+    //   1. explicit `model` param → checked against the live gateway list; it is THIS turn's model
+    //      AND becomes the sticky override so later turns inherit it. The check is ADVISORY (see
+    //      decide_model): an id the gateway does not enumerate, or a list we could not fetch, is
+    //      logged and attempted, never refused. The half-1 guarantee it upholds is "no silent
+    //      fall-through to a DIFFERENT model" — the request is always passed through unchanged.
     //   2. else the sticky override left by an earlier `session.model.set` / `chat {model}`.
     //   3. else the config default (unvalidated — preserves prior behaviour; only *switches* are
     //      validated, so a configured-but-dangling default still runs and fails honestly downstream).
     let explicit_valid = match p.get("model").and_then(Value::as_str) {
         Some(req) => {
-            let available = match gateway_model_ids().await {
-                Ok(a) => a,
-                Err(e) => {
-                    return respond_err(tx, id, ERR_BAD_MODEL, &format!("cannot validate model: {e}"));
+            // Advisory, not fatal — see decide_model. A transport blip or an id the gateway routes
+            // without enumerating must not cost the turn.
+            let fetched = gateway_model_ids().await;
+            let choice = decide_model(
+                &cfg,
+                req,
+                fetched.as_ref().map(|v| v.as_slice()).map_err(|e| e.as_str()),
+            );
+            if let Some(w) = &choice.warning {
+                eprintln!("[serve] model validation: {w}");
+                crate::debuglog::record(
+                    // "serve", not "gateway": the gateway source can be pinned to a per-task
+                    // wire-capture file (AUTOCODE_WIRE_LOG), and this record is serve-side
+                    // control flow, not model traffic — it must not pollute those captures.
+                    "serve",
+                    "model_validation_skipped",
+                    &json!({"requested": req, "using": choice.model, "reason": w}),
+                );
+            }
+            // A non-enumerated id gets one live routability probe BEFORE it becomes the
+            // session's sticky model — without this a typo'd id returns success here and
+            // poisons every later turn with no recovery path. The probe only refuses on a
+            // definitive gateway 4xx; blips and timeouts still pass (advisory stance).
+            if choice.unenumerated {
+                if let Ok(gw) = Gateway::from_env() {
+                    if let Err(msg) = gw.probe_model(&choice.model).await {
+                        return respond_err(
+                            tx,
+                            id,
+                            ERR_BAD_MODEL,
+                            &format!("gateway refused model '{req}': {msg}"),
+                        );
+                    }
                 }
-            };
-            match resolve_valid_model(&cfg, req, &available) {
-                Ok(resolved) => {
+            }
+            {
+                let resolved = choice.model;
+                {
                     *st.model_override.lock().await = Some(resolved.clone());
                     Some(resolved)
                 }
-                Err(msg) => return respond_err(tx, id, ERR_BAD_MODEL, &msg),
             }
         }
         None => None,
@@ -807,7 +841,14 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
                         // `insertions` / `deletions`). Backward-compatible: absent stats change
                         // nothing.
                         if let Event::ToolResult { call_id, .. } = &env.kind {
-                            if let Some(stats) = tool_stats.lock().unwrap().get(call_id).cloned() {
+                            // Poison-proof: a panic elsewhere while the stats lock was held
+                            // must not silently kill event forwarding for the whole run.
+                            let stats = tool_stats
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(call_id)
+                                .cloned();
+                            if let Some(stats) = stats {
                                 merge_into_kind(&mut v, &stats);
                             }
                         }
@@ -837,7 +878,18 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
         json!({ "run_id": run_id, "session_id": sid, "state": "running" }),
     );
     let handle = tokio::spawn(async move {
-        let report = agent.run(&task).await;
+        // catch_unwind so a panic inside the loop still terminates the client's spinner with
+        // an honest error state and still removes the run entry — otherwise the IDE shows
+        // "running" forever and the handle leaks.
+        use futures::FutureExt;
+        let report = match std::panic::AssertUnwindSafe(agent.run(&task)).catch_unwind().await {
+            Ok(r) => r,
+            Err(_) => {
+                let mut r = crate::agent::RunReport::default();
+                r.error = Some("internal error: agent run panicked".into());
+                r
+            }
+        };
         notify(
             &rtx,
             "on_run_state",
@@ -876,15 +928,96 @@ fn merge_into_kind(envelope: &mut Value, stats: &Value) {
 /// `chat {model}` and `session.model.set`. An error (no gateway configured / unreachable) is
 /// surfaced structurally by callers, never swallowed into a silent default.
 async fn gateway_model_ids() -> Result<Vec<String>, String> {
-    match auto_provider::LiteLlmProvider::from_env() {
-        Ok(p) => p.list_models().await.map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
+    let p = match auto_provider::LiteLlmProvider::from_env() {
+        Ok(p) => p,
+        Err(e) => return Err(e.to_string()),
+    };
+    // Retry transient failures briefly: this preflight was measurably LESS robust than the
+    // chat call it guards (which retries 5×) — one blip on a healthy gateway killed tasks
+    // in 0.3 s, and cold-restarting local backends make such blips routine.
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300 * attempt as u64)).await;
+        }
+        match p.list_models().await {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+/// The model a turn will actually use, plus why validation could not confirm it (if so).
+///
+/// `model` is ALWAYS the caller's own request, resolved through config aliases — never a
+/// substitute. That is what preserves the half-1 guarantee (no silent fallback to a different
+/// model); refusing to run was never part of it.
+pub struct ModelChoice {
+    pub model: String,
+    pub warning: Option<String>,
+    /// True when the gateway's list was fetched fine but does not enumerate this id — the one
+    /// warning case worth a live routability probe before the id becomes session-sticky.
+    pub unenumerated: bool,
+}
+
+/// Decide the turn's model from the request and whatever the gateway's `/v1/models` said.
+///
+/// Validation here is ADVISORY, because the check was demonstrably more brittle than the thing it
+/// was checking. Two failures, both observed live:
+///
+/// 1. **The list is incomplete by construction.** `/v1/models` advertises the gateway's 8 *aliases*,
+///    but the gateway happily routes concrete deployment ids. Pinning
+///    `openrouter/poolside/laguna-m.1:free` returns a normal completion over curl, yet a rejection
+///    here killed three benchmark lanes at one task each (2026-07-26) — the model worked; only our
+///    allowlist said otherwise.
+/// 2. **A transport blip was fatal.** `gateway_model_ids()` fetches once with no retry, while the
+///    chat call it guards retries 5× with backoff. One failed request on a healthy gateway killed a
+///    task in 0.3 s and, three in a row, parked a whole lane for 30 minutes.
+///
+/// So: when the gateway confirms the model, use the resolved id. When it does not — because the
+/// list could not be fetched, or is empty, or simply does not enumerate that id — attempt the
+/// request anyway and let the gateway be the arbiter. It returns a precise structured error for a
+/// genuinely absent model, and that path already retries properly.
+pub fn decide_model(
+    cfg: &Config,
+    requested: &str,
+    available: Result<&[String], &str>,
+) -> ModelChoice {
+    match available {
+        Ok(list) if !list.is_empty() => match resolve_valid_model(cfg, requested, list) {
+            Ok(model) => ModelChoice { model, warning: None, unenumerated: false },
+            Err(msg) => ModelChoice {
+                model: cfg.resolve(requested),
+                warning: Some(format!(
+                    "{msg} — attempting anyway (the gateway routes ids it does not enumerate)"
+                )),
+                unenumerated: true,
+            },
+        },
+        Ok(_) => ModelChoice {
+            model: cfg.resolve(requested),
+            warning: Some(
+                "gateway advertised no models; skipping validation and attempting the request"
+                    .to_string(),
+            ),
+            unenumerated: false,
+        },
+        Err(e) => ModelChoice {
+            model: cfg.resolve(requested),
+            warning: Some(format!(
+                "could not reach the gateway model list ({e}); skipping validation — the chat call \
+                 retries and will report a genuinely missing model"
+            )),
+            unenumerated: false,
+        },
     }
 }
 
 /// Resolve `requested` (an alias like `fast`/`local` or a concrete id) through config, then confirm
 /// the gateway actually offers it. Returns the concrete model to route to, or a human-readable
-/// error (never a silent fallback) when neither the resolved id nor the raw request is on offer.
+/// error when neither the resolved id nor the raw request is on offer. Callers go through
+/// [`decide_model`], which treats that error as advisory rather than fatal.
 fn resolve_valid_model(cfg: &Config, requested: &str, available: &[String]) -> Result<String, String> {
     let resolved = cfg.resolve(requested);
     if available.iter().any(|m| m == &resolved) {
@@ -931,18 +1064,39 @@ async fn session_model_set(
     let Some(requested) = p.get("model").and_then(Value::as_str).map(str::to_string) else {
         return respond_err(tx, id, ERR_UNKNOWN, "session.model.set needs model");
     };
-    let available = match gateway_model_ids().await {
-        Ok(a) => a,
-        Err(e) => return respond_err(tx, id, ERR_BAD_MODEL, &format!("cannot validate model: {e}")),
-    };
+    let fetched = gateway_model_ids().await;
     let cfg = Config::load(&st.workspace);
-    match resolve_valid_model(&cfg, &requested, &available) {
-        Ok(resolved) => {
-            *st.model_override.lock().await = Some(resolved.clone());
-            respond(tx, id, json!({ "model": resolved, "requested": requested }));
-        }
-        Err(msg) => respond_err(tx, id, ERR_BAD_MODEL, &msg),
+    let choice = decide_model(
+        &cfg,
+        &requested,
+        fetched.as_ref().map(|v| v.as_slice()).map_err(|e| e.as_str()),
+    );
+    if let Some(w) = &choice.warning {
+        eprintln!("[serve] model validation: {w}");
+        crate::debuglog::record(
+            // "serve", not "gateway" — see the matching note in `chat`.
+            "serve",
+            "model_validation_skipped",
+            &json!({"requested": requested, "using": choice.model, "reason": w}),
+        );
     }
+    // Same probe as `chat`'s explicit-model path: a typo'd id must not become session-sticky.
+    // Only a definitive gateway 4xx refuses; blips/timeouts pass (advisory stance).
+    if choice.unenumerated {
+        if let Ok(gw) = Gateway::from_env() {
+            if let Err(msg) = gw.probe_model(&choice.model).await {
+                return respond_err(
+                    tx,
+                    id,
+                    ERR_BAD_MODEL,
+                    &format!("gateway refused model '{requested}': {msg}"),
+                );
+            }
+        }
+    }
+    let resolved = choice.model;
+    *st.model_override.lock().await = Some(resolved.clone());
+    respond(tx, id, json!({ "model": resolved, "requested": requested, "unvalidated": choice.warning }));
 }
 
 /// Fixed instruction for `title.generate`. The cheap model produces a short label only.
@@ -3102,6 +3256,41 @@ mod tests {
         // unknown → Err, and the message names the offending request (no silent default).
         let err = resolve_valid_model(&cfg, "gpt-9-imaginary", &available).unwrap_err();
         assert!(err.contains("gpt-9-imaginary"), "structured refusal names the model: {err}");
+    }
+
+    // decide_model is ADVISORY: the two live failures that motivated it must both now proceed.
+    #[test]
+    fn decide_model_attempts_rather_than_refusing() {
+        let cfg = Config::default();
+        let listed = vec!["fast".to_string(), "coding".to_string(), "local".to_string()];
+
+        // Confirmed by the gateway → resolved id, no warning.
+        let c = decide_model(&cfg, "coding", Ok(&listed));
+        assert_eq!(c.model, "coding");
+        assert!(c.warning.is_none(), "a listed model needs no warning");
+
+        // FAILURE 1 — an id the gateway routes but does not enumerate (`/v1/models` advertises
+        // aliases only). This killed the three free-laguna lanes at one task each.
+        let pinned = "openrouter/poolside/laguna-m.1:free";
+        let c = decide_model(&cfg, pinned, Ok(&listed));
+        assert_eq!(c.model, pinned, "must pass the request through unchanged, never substitute");
+        assert!(c.warning.is_some(), "unlisted id is attempted, but the doubt is recorded");
+
+        // FAILURE 2 — the list could not be fetched at all (transport blip on a healthy gateway).
+        // This killed tasks in 0.3s and parked a lane for 30 minutes.
+        let c = decide_model(&cfg, "coding", Err("transport error: error sending request"));
+        assert_eq!(c.model, "coding");
+        assert!(c.warning.as_deref().unwrap().contains("could not reach"));
+
+        // An empty list is no evidence either.
+        let c = decide_model(&cfg, "coding", Ok(&[]));
+        assert_eq!(c.model, "coding");
+        assert!(c.warning.is_some());
+
+        // The half-1 guarantee still holds: no substitution in ANY branch.
+        for avail in [Ok(&listed[..]), Ok(&[][..]), Err("boom")] {
+            assert_eq!(decide_model(&cfg, "gpt-9-imaginary", avail).model, "gpt-9-imaginary");
+        }
     }
 
     // Turn-model precedence + the RouteReason recorded on the chain: explicit wins (Override), a

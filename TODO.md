@@ -8,17 +8,20 @@
       record serving backend  (2026-07-23: all 4 PASS; backend=cerebras/gpt-oss-120b)
 - [x] If probes fail: stop, report to user, wait — no runs against a dead alias  (n/a; passed)
 
-## Phase 1 — baseline
-- [ ] Weekly run: BENCH_CHAT_MODEL=coding, AUTOCODE_BIN=artifacts/bin/autocode-4d-merged,
-      serial, FRESH run-id, NO --resume (07-22 partial N0 is 504-poisoned; don't extend)
-      **BLOCKED 2026-07-23: `coding` free-tier pool quota-exhausted under sustained load
-      (cerebras TPD + groq 200K TPD capped in ~1.5h). N0 killed at 22/24 (6 honest PASS,
-      16 infra-0.0). Needs user decision — see BENCH-LOOP-PROGRESS.md 07-23 entry.**
-- [ ] Re-run any INFRA-flagged tasks; record N0/24 + run_id in BENCH-LOOP-PROGRESS.md
+## Phase 1 — baseline (COMPLETED 2026-07-25)
+- [x] Merged N0/24 = 18 PASS / 24 weekly tasks across 4 passes (r2→fixup→final→last4).
+      No single clean pass due to cron + thermal gate infra, but every task has an honest
+      non-infra result. See BENCH-LOOP-PROGRESS.md for full run_ids and per-task scores.
+      Hazards documented: cron (:13/:43) + thermal gate (82°C) = cascading preflight exit-4.
 
-## Phase 2 — measure B5
+## Phase 2 — measure B5 (build done; 2 partial attempts, 6/24 honest so far)
 - [x] Build + freeze artifacts/bin/autocode-b5 (2026-07-21, 163 tests green)
 - [ ] Weekly run vs N0 (same pin); record N1 + long-horizon partials
+      **BLOCKED 2026-07-25 20:58: thermal gate + cron cascade. 2 attempts killed.
+      6/24 honest (1 PASS, 5 FAIL). Box heat-soaked (81°C+). Needs overnight cooldown
+      and/or resuming in early morning before cron cycles.**
+      Partial N1: xml-entity-expansion FAIL, notes-idor FAIL — possible regressions
+      vs N0 (both PASS). Config-clone holds (PASS on both). 18 tasks remain unmeasured.
 - [ ] Keep (N1 ≥ N0) or diagnose before proceeding
 
 ## Phase 3 — B3 parser fixes (bench/B3-QWEN-PARSER-AUDIT.md)

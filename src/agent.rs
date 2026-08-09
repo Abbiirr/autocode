@@ -704,13 +704,19 @@ impl Agent {
                 );
                 // B5: apply the Assembler's eviction decisions to the real request array —
                 // previously ContextPlan was logging-only and `msgs` grew unboundedly.
-                apply_evictions(
-                    &plan,
-                    &tool_obs,
-                    observations.len(),
-                    &mut msgs,
-                    &mut evicted_idx,
-                );
+                // OPT-IN: measured −3 on the weekly bench (oldest-first eviction deletes the
+                // early reference read exactly on long iterative tasks), so the mutation is
+                // gated until the selection policy is smarter. Planning still runs above
+                // unconditionally — ContextPlan events and budget accounting are unchanged.
+                if context_evict_enabled(std::env::var("AUTOCODE_CONTEXT_EVICT").ok().as_deref()) {
+                    apply_evictions(
+                        &plan,
+                        &tool_obs,
+                        observations.len(),
+                        &mut msgs,
+                        &mut evicted_idx,
+                    );
+                }
             }
 
             let corr = new_ulid();
@@ -914,7 +920,17 @@ impl Agent {
                     },
                     &tctx,
                 );
-                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+                // Parse failures degrade stats/verify-matching downstream, so they must at
+                // least be diagnosable — the same parse inside dispatch reports to the model,
+                // but this copy feeds edit snapshots and the verify gate silently.
+                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|e| {
+                    crate::debuglog::record(
+                        "agent",
+                        "args_parse_err",
+                        &json!({"tool": tc.name, "err": e.to_string()}),
+                    );
+                    Value::Null
+                });
                 // Snapshot the pre-edit content BEFORE dispatch so an honest diff-stat can be taken
                 // against the tool's post-write state (the tool updates the shared work set).
                 let before = self.edit_target_snapshot(&tc.name, &args);
@@ -974,7 +990,12 @@ impl Agent {
                     }
                 }
                 if entry.as_object().is_some_and(|o| !o.is_empty()) {
-                    self.tool_stats.lock().unwrap().insert(call_id, entry);
+                    // Poison-proof: a panic elsewhere while this lock was held must not also
+                    // kill stats publishing (the map stays consistent — inserts are atomic).
+                    self.tool_stats
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(call_id, entry);
                 }
                 let _ = self.session.append(
                     Event::ToolResult {
@@ -1100,6 +1121,7 @@ impl Agent {
             // homogeneous self-repeat and heterogeneous shapes (read_fileedit_file).
             let known = self.known_tool_names();
             if let Some(parts) = tools::detect_concatenated_tools(&tc.name, &known) {
+                log_toolcall(tc, "concatenated_split_hint", json!({"parts": parts, "known": known}));
                 return (tools::concatenated_call_hint(&tc.name, &parts), true, None);
             }
             // Fix 6: even when the name does not partition cleanly, ≥2 known tool names embedded
@@ -1107,6 +1129,7 @@ impl Agent {
             // retries each separately instead of seeing an opaque "unknown tool".
             let embedded = known.iter().filter(|&&k| tc.name.contains(k)).count();
             if embedded >= 2 {
+                log_toolcall(tc, "concatenated_embedded_hint", json!({"known": known}));
                 return (
                     format!(
                         "tool-call rejected: `{}` looks like multiple tool calls concatenated \
@@ -1117,9 +1140,27 @@ impl Agent {
                     None,
                 );
             }
+            log_toolcall(tc, "unknown_tool", json!({"known": known}));
             return (format!("unknown tool: {}", tc.name), true, None);
         };
-        let args: Value = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+        // Parsed EXPLICITLY rather than `.unwrap_or(Value::Null)`: a model that emits malformed
+        // argument JSON and a model that omits a required argument both end up at the same
+        // "missing string arg `path`" error downstream, which makes the two indistinguishable in
+        // the logs — and they need opposite repairs (re-ask for valid JSON vs. supply the field).
+        let args: Value = match serde_json::from_str(&tc.arguments) {
+            Ok(v) => {
+                log_toolcall(tc, "dispatched", json!({"args_parse": "ok"}));
+                v
+            }
+            Err(e) => {
+                log_toolcall(
+                    tc,
+                    "args_parse_error",
+                    json!({"error": e.to_string(), "arg_len": tc.arguments.len()}),
+                );
+                Value::Null
+            }
+        };
         let declared = tool.declared_effects().to_vec();
         let ctx = AutoCtx {
             session: &self.session,
@@ -1131,8 +1172,16 @@ impl Agent {
             turn_id,
         };
         match tool.call(args, &ctx).await {
-            Ok(o) => (render_outcome(&o), o.is_error, Some(o)),
-            Err(e) => (format!("tool error: {e}"), true, None),
+            Ok(o) => {
+                if o.is_error {
+                    log_toolcall(tc, "tool_reported_error", json!({"output": truncate_for_log(&render_outcome(&o))}));
+                }
+                (render_outcome(&o), o.is_error, Some(o))
+            }
+            Err(e) => {
+                log_toolcall(tc, "tool_error", json!({"error": e.to_string()}));
+                (format!("tool error: {e}"), true, None)
+            }
         }
     }
 
@@ -1388,6 +1437,14 @@ struct ToolObsMeta {
 /// touched again (and never "un-evicted" just because it fell out of a later round's decision
 /// set), and pinned/non-tool messages are never candidates because only real tool observations
 /// ever appear in `tool_obs`.
+/// Whether B5 eviction actually mutates the request history. Default OFF: the blanket
+/// oldest-first policy measured −3 tasks on the weekly bench (it evicts the early reference
+/// read on long iterative tasks). `AUTOCODE_CONTEXT_EVICT=1`/`true` opts in for measurement.
+/// Pure for unit-testability.
+fn context_evict_enabled(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1") | Some("true"))
+}
+
 fn apply_evictions(
     plan: &ContextPlan,
     tool_obs: &[ToolObsMeta],
@@ -1681,6 +1738,16 @@ mod tests {
     }
 
     #[test]
+    fn context_evict_is_opt_in() {
+        // Default OFF: B5's blanket eviction measured −3 weekly; mutation requires opting in.
+        assert!(!context_evict_enabled(None));
+        assert!(!context_evict_enabled(Some("")));
+        assert!(!context_evict_enabled(Some("0")));
+        assert!(context_evict_enabled(Some("1")));
+        assert!(context_evict_enabled(Some("true")));
+    }
+
+    #[test]
     fn should_fallback_from_route_fires_once_only_when_routed_model_failed() {
         // Routed model just failed, differs from base, no prior fallback ⇒ fall back.
         assert!(should_fallback_from_route("bench_large", "bench_large", "coding", false));
@@ -1859,4 +1926,42 @@ mod tests {
             other => panic!("expected a Tool message, got {other:?}"),
         }
     }
+}
+
+/// Explicit per-tool-call disposition record — the substrate for self-healing tool calls.
+///
+/// Small self-hosted models fail tool calling in ways that all collapse into the same opaque
+/// downstream error unless they are distinguished AT THE POINT OF DISPATCH: a hallucinated tool
+/// name, several calls fused into one name, argument JSON that does not parse, arguments that
+/// parse but violate the schema, and a tool that ran and reported failure are five different
+/// repairs. Each is logged here with the RAW arguments string, so a repair strategy can be
+/// designed against real traffic and, later, verified against it.
+///
+/// `disposition` is one of: `dispatched`, `unknown_tool`, `args_parse_error`,
+/// `concatenated_split_hint`, `concatenated_embedded_hint`, `tool_error`, `tool_reported_error`.
+fn log_toolcall(tc: &GwToolCall, disposition: &str, extra: Value) {
+    crate::debuglog::record(
+        "toolcall",
+        disposition,
+        &json!({
+            "name": tc.name,
+            "call_id": tc.id,
+            "arguments_raw": tc.arguments,
+            "detail": extra,
+        }),
+    );
+}
+
+/// Tool output can be a whole file; keep the log record bounded (the full text is already in the
+/// event stream when AUTOCODE_EVENT_CONTENT is on).
+fn truncate_for_log(s: &str) -> String {
+    const MAX: usize = 2000;
+    if s.len() <= MAX {
+        return s.to_string();
+    }
+    let mut cut = MAX;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}… [{} bytes total]", &s[..cut], s.len())
 }

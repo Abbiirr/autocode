@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
         Some("skills") => skills_cmd(args),
         Some("sessions") => sessions_cmd(args),
         Some("session") => session_cmd(args),
-        Some("mcp-serve") => mcp_serve(args).await,
+        Some("mcp-serve") | Some("mcp") => mcp_serve(args).await,
         Some("serve") => serve(args).await,
         Some("app") => app(args).await,
         Some("bench") => bench(args).await,
@@ -31,6 +31,7 @@ async fn main() -> Result<()> {
                  autocode run --workspace DIR [--model M] [--profile autocode|bash|files] \"task\"\n  \
                  autocode serve --workspace DIR [--port N] [--ide DIR] [--agentd-url WS] [--agentd-token-file PATH]\n  \
                  autocode app --workspace DIR [--port N]   (native desktop window)\n  \
+                 autocode mcp-serve [--workspace DIR]      (stdio MCP server; workspace defaults to cwd)\n  \
                  autocode models\n  \
                  autocode doctor"
             );
