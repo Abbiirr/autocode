@@ -114,7 +114,13 @@ impl McpServe {
             }
         };
         let cfg = crate::config::Config::load(&self.workspace);
-        let model = cfg.resolve(args.get("model").and_then(Value::as_str).unwrap_or(&cfg.model));
+        // Named endpoints are only knowable from config, which is loaded after the gateway.
+        let gateway = gateway.with_endpoints(&cfg);
+        let model = cfg.resolve(
+            args.get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&cfg.model),
+        );
         let rounds = args
             .get("rounds")
             .and_then(Value::as_u64)
@@ -193,7 +199,10 @@ impl McpServe {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                (format!("{}\n{}", o.summary, body).trim().to_string(), o.is_error)
+                (
+                    format!("{}\n{}", o.summary, body).trim().to_string(),
+                    o.is_error,
+                )
             }
             Err(e) => (format!("tool error: {e}"), true),
         };
@@ -415,12 +424,18 @@ mod tests {
         let resp = serve
             .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .await;
-        assert!(resp.is_empty(), "notification must get no reply, got: {resp}");
+        assert!(
+            resp.is_empty(),
+            "notification must get no reply, got: {resp}"
+        );
         // ping answers with an empty result, not method-not-found.
         let resp = serve
             .handle_line(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#)
             .await;
-        assert!(resp.contains("\"result\""), "ping must succeed, got: {resp}");
+        assert!(
+            resp.contains("\"result\""),
+            "ping must succeed, got: {resp}"
+        );
         assert!(!resp.contains("method not found"));
     }
 
@@ -431,12 +446,18 @@ mod tests {
         let resp = serve
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#)
             .await;
-        assert!(resp.contains("\"2025-06-18\""), "must echo a supported requested version, got: {resp}");
+        assert!(
+            resp.contains("\"2025-06-18\""),
+            "must echo a supported requested version, got: {resp}"
+        );
         // An unknown version falls back to our pinned one rather than parroting it.
         let resp = serve
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#)
             .await;
-        assert!(!resp.contains("1999-01-01"), "unknown version must not be echoed, got: {resp}");
+        assert!(
+            !resp.contains("1999-01-01"),
+            "unknown version must not be echoed, got: {resp}"
+        );
     }
 
     #[tokio::test]
@@ -446,13 +467,19 @@ mod tests {
         let list = serve
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .await;
-        assert!(list.contains("autocode_run"), "delegation tool must be listed");
+        assert!(
+            list.contains("autocode_run"),
+            "delegation tool must be listed"
+        );
         // Missing task arg is a tool error, not a crash.
         let resp = serve
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"autocode_run","arguments":{}}}"#)
             .await;
         assert!(resp.contains("\"isError\":true"), "got: {resp}");
-        assert!(resp.contains("task"), "error must name the missing arg, got: {resp}");
+        assert!(
+            resp.contains("task"),
+            "error must name the missing arg, got: {resp}"
+        );
     }
 
     #[test]

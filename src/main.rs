@@ -1,5 +1,6 @@
 //! `autocode` — the coding-harness CLI.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -24,26 +25,69 @@ async fn main() -> Result<()> {
         Some("serve") => serve(args).await,
         Some("app") => app(args).await,
         Some("bench") => bench(args).await,
-        _ => {
-            eprintln!(
-                "autocode — a coding harness on the auto kernel\n\
-                 usage:\n  \
-                 autocode run --workspace DIR [--model M] [--profile autocode|bash|files] \"task\"\n  \
-                 autocode serve --workspace DIR [--port N] [--ide DIR] [--agentd-url WS] [--agentd-token-file PATH]\n  \
-                 autocode app --workspace DIR [--port N]   (native desktop window)\n  \
-                 autocode mcp-serve [--workspace DIR]      (stdio MCP server; workspace defaults to cwd)\n  \
-                 autocode models\n  \
-                 autocode doctor"
-            );
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{USAGE}");
             Ok(())
+        }
+        // Bare `autocode` (and `autocode --model X`) opens an interactive session, the way
+        // `claude` and `codex` do. Piped or redirected I/O has no terminal to drive, so that
+        // case keeps printing usage instead of failing inside terminal setup.
+        None => {
+            if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                tui(args).await
+            } else {
+                println!("{USAGE}");
+                Ok(())
+            }
+        }
+        Some(unknown) => {
+            eprintln!("autocode: unknown command `{unknown}`\n\n{USAGE}");
+            std::process::exit(2);
         }
     }
 }
 
+const USAGE: &str = "autocode — a coding harness on the auto kernel\n\
+     usage:\n  \
+     autocode                                  interactive session (the default)\n  \
+     autocode run --workspace DIR [--model M] [--profile autocode|bash|files] \"task\"\n  \
+     autocode serve --workspace DIR [--port N] [--ide DIR] [--agentd-url WS] [--agentd-token-file PATH]\n  \
+     autocode app --workspace DIR [--port N]   (native desktop window)\n  \
+     autocode mcp-serve [--workspace DIR]      (stdio MCP server; workspace defaults to cwd)\n  \
+     autocode models\n  \
+     autocode doctor";
+
+/// `--workspace`, validated. An explicitly-passed path that is not an existing directory is fatal
+/// (exit 2, the code the CLI already uses for a bad invocation) instead of the silent fallback to
+/// the current directory it used to be — the workspace is the run's blast radius, and the old
+/// behavior pointed a write-enabled run at whatever directory the user happened to be in
+/// (`HARNESS_BEHAVIOR.md` F5). Omitting the flag still defaults to the cwd.
+fn workspace(args: &Args) -> PathBuf {
+    match args.workspace() {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("autocode: {msg}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Bare `autocode` — the interactive terminal session.
+async fn tui(args: Args) -> Result<()> {
+    let workspace = workspace(&args);
+    let profile = Profile::parse(&args.get("profile").unwrap_or_else(|| "autocode".into()))
+        .ok_or_else(|| anyhow::anyhow!("unknown profile"))?;
+    autocode::tui::run(autocode::tui::Options {
+        workspace,
+        model: args.get("model"),
+        profile,
+        rounds: args.get("rounds").and_then(|s| s.parse().ok()),
+    })
+    .await
+}
+
 async fn run(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let workspace = workspace(&args);
     let cfg = autocode::config::Config::load(&workspace);
     // --model may be an alias (coding/fast/thinking/local) or a concrete gateway model.
     let model = cfg.resolve(&args.get("model").unwrap_or_else(|| cfg.model.clone()));
@@ -61,6 +105,7 @@ async fn run(args: Args) -> Result<()> {
 
     // Slash-command / skill preprocessing.
     let skills = autocode::skills::load_skills(&workspace);
+    let raw_task = demangle_task(raw_task, &skills);
     let (system_add, task, read_only) =
         match autocode::slash::dispatch(&raw_task, &skills, &cfg.summary()) {
             autocode::slash::Slash::Print(s) => {
@@ -80,10 +125,10 @@ async fn run(args: Args) -> Result<()> {
             autocode::roles::architect_editor(&cfg, &workspace, &task, max_rounds).await?;
         println!("\n=== plan ===\n{}", plan.trim());
         print_report(&report);
-        return Ok(());
+        return finish(&report);
     }
 
-    let gateway = Gateway::from_env()?;
+    let gateway = Gateway::from_env()?.with_endpoints(&cfg);
     let store = autocode::open_store(&workspace)?;
     let session = autocode::new_session_cfg(&store, &cfg)?;
     let mut policy = cfg.policy(&workspace);
@@ -101,9 +146,60 @@ async fn run(args: Args) -> Result<()> {
     }
     let report = agent.run(&task).await;
     print_report(&report);
+    finish(&report)
+}
+
+/// The slash commands `slash::dispatch` handles itself. Skill names are added at call time.
+const SLASH_COMMANDS: [&str; 3] = ["help", "skills", "config"];
+
+/// Repair a task argument that Git Bash (MSYS2) path-converted on the way in.
+///
+/// `autocode run "/plan …"` reaches the process as `C:/Program Files/Git/plan …`, which matches no
+/// skill — so the read-only command the user typed runs write-enabled, silently
+/// (`HARNESS_BEHAVIOR.md` C2/C3/C5). The rewrite itself is conservative and lives in
+/// [`clap_lite::demangle_msys_slash`]; this only supplies the known names and says what it did,
+/// because a task the harness *changed* must never be a silent change.
+fn demangle_task(raw_task: String, skills: &[autocode::skills::Skill]) -> String {
+    let known: Vec<String> = SLASH_COMMANDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain(skills.iter().map(|s| s.name.clone()))
+        .collect();
+    match clap_lite::demangle_msys_slash(&raw_task, &known, |p| p.exists()) {
+        Some(fixed) => {
+            let name = fixed.split_whitespace().next().unwrap_or("").to_string();
+            eprintln!(
+                "autocode: the shell path-converted `{name}` into an absolute path; reading it as \
+                 `{name}` (set MSYS_NO_PATHCONV=1 in Git Bash to stop the rewrite)"
+            );
+            fixed
+        }
+        None => raw_task,
+    }
+}
+
+/// Exit status for a completed run: non-zero when the run carried a hard error, so scripts and CI
+/// can tell a failed run from a successful one. It used to print the error and exit 0
+/// (`HARNESS_BEHAVIOR.md` F2/F9). `process::exit` rather than `Err` — the error text is already on
+/// stdout from [`print_report`], and returning it would print it a second time.
+fn finish(report: &autocode::agent::RunReport) -> Result<()> {
+    if report.error.is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
+/// The end-of-run receipt.
+///
+/// `verified` and `finished` are printed because they are the harness's own honesty signals and
+/// were previously computed but never shown (`HARNESS_BEHAVIOR.md` B3/B6): `verified=yes` means an
+/// edit was applied AND a real verification command succeeded, `no` means edits happened with no
+/// passing verification, `n/a` means the run made no edits so there was nothing to verify.
+///
+/// The two counters are named `*_attempted` because that is what they count — they increment when a
+/// call is dispatched, not when it succeeds, so a run whose every command was denied still shows a
+/// non-zero count (`HARNESS_BEHAVIOR.md` B4). Nothing machine-parses this text (`bench` emits its
+/// own JSON; the harbor adapter reads only the `tokens=…(in …, out …)` group, which is unchanged).
 fn print_report(report: &autocode::agent::RunReport) {
     println!("\n=== {} @ {} ===", report.profile, report.model);
     if let Some(e) = &report.error {
@@ -111,7 +207,7 @@ fn print_report(report: &autocode::agent::RunReport) {
     }
     println!("final: {}", report.final_text.trim());
     println!(
-        "rounds={} tool_calls={} edits={} commands={} tokens={}(in {}, out {}) wall={}ms events={} chain={}",
+        "rounds={} tool_calls={} edits_attempted={} commands_attempted={} tokens={}(in {}, out {}) wall={}ms events={} chain={} verified={} finished={}",
         report.rounds,
         report.tool_calls,
         report.edits,
@@ -122,6 +218,12 @@ fn print_report(report: &autocode::agent::RunReport) {
         report.wall_ms,
         report.events,
         if report.chain_ok { "ok" } else { "BROKEN" },
+        match report.verified {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "n/a",
+        },
+        report.finished,
     );
 }
 
@@ -139,12 +241,17 @@ async fn bench(args: Args) -> Result<()> {
         .filter(|s| !s.is_empty())
         .collect();
     let profiles = autocode::bench::parse_profiles(
-        &args.get("profiles").unwrap_or_else(|| "autocode,bash".into()),
+        &args
+            .get("profiles")
+            .unwrap_or_else(|| "autocode,bash".into()),
     );
     if profiles.is_empty() {
         bail!("no valid profiles (use autocode,bash,files)");
     }
-    let rounds: u32 = args.get("rounds").and_then(|s| s.parse().ok()).unwrap_or(18);
+    let rounds: u32 = args
+        .get("rounds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(18);
     let concurrency: usize = args
         .get("concurrency")
         .and_then(|s| s.parse().ok())
@@ -167,9 +274,7 @@ async fn bench(args: Args) -> Result<()> {
 }
 
 fn config_cmd(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let workspace = workspace(&args);
     let cfg = autocode::config::Config::load(&workspace);
     match args.positional.first().map(String::as_str) {
         Some("path") => {
@@ -185,12 +290,13 @@ fn config_cmd(args: Args) -> Result<()> {
 }
 
 fn skills_cmd(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let workspace = workspace(&args);
     if args.positional.first().map(String::as_str) == Some("init") {
         let n = autocode::skills::init_skills(&workspace)?;
-        println!("wrote {n} skill(s) to {}/.autocode/skills", workspace.display());
+        println!(
+            "wrote {n} skill(s) to {}/.autocode/skills",
+            workspace.display()
+        );
         return Ok(());
     }
     for s in autocode::skills::load_skills(&workspace) {
@@ -211,9 +317,7 @@ fn store_root(workspace: &std::path::Path) -> PathBuf {
 }
 
 fn sessions_cmd(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let workspace = workspace(&args);
     let root = store_root(&workspace);
     let sessions = autocode::sessions::list(&root)?;
     if sessions.is_empty() {
@@ -257,9 +361,7 @@ fn session_cmd(args: Args) -> Result<()> {
 }
 
 async fn mcp_serve(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let workspace = workspace(&args);
     let serve = autocode::mcp::build(&workspace)?;
     eprintln!(
         "autocode MCP server on stdio — exposing the coding tool surface with kernel banding + trace"
@@ -268,10 +370,11 @@ async fn mcp_serve(args: Args) -> Result<()> {
 }
 
 async fn serve(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let port: u16 = args.get("port").and_then(|s| s.parse().ok()).unwrap_or(8930);
+    let workspace = workspace(&args);
+    let port: u16 = args
+        .get("port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8930);
     // The IDE bundle ships next to the autocode checkout; --ide overrides for dev.
     let ide = ide_dist(&args);
     autocode::server::serve(workspace, port, ide, agentd_config(&args)).await
@@ -299,14 +402,20 @@ fn agentd_config(args: &Args) -> autocode::agentd::AgentConfig {
 /// rely on the user's browser is ever needed: swap this for a wry/Tauri shell — Linux then needs
 /// `libwebkit2gtk-4.1-dev` at build time; Windows uses the bundled WebView2 runtime.
 async fn app(args: Args) -> Result<()> {
-    let workspace = PathBuf::from(args.get("workspace").unwrap_or_else(|| ".".into()))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let port: u16 = args.get("port").and_then(|s| s.parse().ok()).unwrap_or(8930);
+    let workspace = workspace(&args);
+    let port: u16 = args
+        .get("port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8930);
     let ide = ide_dist(&args);
 
     // The bridge runs in the background; the browser window is the foreground process we wait on.
-    let server = tokio::spawn(autocode::server::serve(workspace, port, ide, agentd_config(&args)));
+    let server = tokio::spawn(autocode::server::serve(
+        workspace,
+        port,
+        ide,
+        agentd_config(&args),
+    ));
 
     // Wait for the bridge to accept connections — or surface why the server task died (e.g. port in use).
     let url = format!("http://127.0.0.1:{port}/");
@@ -315,7 +424,10 @@ async fn app(args: Args) -> Result<()> {
         if server.is_finished() {
             return server.await?;
         }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
             ready = true;
             break;
         }
@@ -358,7 +470,9 @@ fn ide_dist(args: &Args) -> PathBuf {
     args.get("ide")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("AUTOCODE_IDE").map(PathBuf::from))
-        .or_else(|| std::env::var_os("AUTOCODE_HOME").map(|h| PathBuf::from(h).join("IDE").join("dist")))
+        .or_else(|| {
+            std::env::var_os("AUTOCODE_HOME").map(|h| PathBuf::from(h).join("IDE").join("dist"))
+        })
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
@@ -380,11 +494,21 @@ fn find_browser() -> Option<PathBuf> {
             "chrome",
         ]
     } else {
-        &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"]
+        &[
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+        ]
     };
     candidates.iter().find_map(|c| {
         let p = PathBuf::from(c);
-        if p.is_absolute() { p.is_file().then_some(p) } else { on_path(c) }
+        if p.is_absolute() {
+            p.is_file().then_some(p)
+        } else {
+            on_path(c)
+        }
     })
 }
 
@@ -392,19 +516,88 @@ fn find_browser() -> Option<PathBuf> {
 fn on_path(name: &str) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
     std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| {
-        exts.iter().map(|e| dir.join(format!("{name}{e}"))).find(|p| p.is_file())
+        exts.iter()
+            .map(|e| dir.join(format!("{name}{e}")))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Where the gateway lives when nothing configures one — the same default the kernel provider and
+/// `Gateway::from_env` apply.
+const DEFAULT_GATEWAY_BASE: &str = "http://localhost:4000";
+
+/// Gateway credentials as the harness actually resolves them: process env first, then `./.env`,
+/// then `~/.autocode/.env` (see [`autocode::envfile`]). `LiteLlmProvider::from_env` reads the
+/// process environment only, so a key that lives in a `.env` file would be invisible to it — this
+/// is the reason `models` builds the provider by hand instead. The key is returned so a provider
+/// can be constructed; it is never printed.
+fn gateway_env() -> Result<(String, String)> {
+    let key = autocode::envfile::var("LITELLM_MASTER_KEY")
+        .ok_or_else(|| anyhow::anyhow!("LITELLM_MASTER_KEY not set"))?;
+    let base = autocode::envfile::var("LITELLM_BASE_URL")
+        .unwrap_or_else(|| DEFAULT_GATEWAY_BASE.to_string());
+    Ok((base, key))
+}
+
+/// Which layer defined `key`, for `doctor`'s benefit: `env` / `./.env` / `~/.autocode/.env` /
+/// `default`. [`autocode::envfile::var`] is a value facade and deliberately reports no provenance,
+/// so this re-walks the same files in the same precedence order. It reads names only — never a
+/// value — so a key can be located without ever being shown.
+fn env_source(key: &str) -> String {
+    if std::env::var(key).is_ok() {
+        return "env".into();
+    }
+    let mut files = vec![(PathBuf::from(".env"), "./.env")];
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        files.push((
+            PathBuf::from(home).join(".autocode").join(".env"),
+            "~/.autocode/.env",
+        ));
+    }
+    for (path, label) in files {
+        let defined = std::fs::read_to_string(&path)
+            .map(|text| defines_key(&text, key))
+            .unwrap_or(false);
+        if defined {
+            return label.into();
+        }
+    }
+    "default".into()
+}
+
+/// Whether dotenv-style `text` assigns `key`. Mirrors `envfile`'s boring subset (blank and `#`
+/// lines skipped, an optional `export ` prefix tolerated); used only to name a source, never to
+/// read a value, so it does not need that parser's quote handling.
+fn defines_key(text: &str, key: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        line.split_once('=').is_some_and(|(k, _)| k.trim() == key)
     })
 }
 
 async fn models() -> Result<()> {
-    // Reuse the kernel provider's model listing.
-    let p = auto_provider::LiteLlmProvider::from_env().map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    for id in p.list_models().await.map_err(|e| anyhow::anyhow!(e.to_string()))? {
+    // Reuse the kernel provider's model listing, but resolve the gateway through `envfile` so a
+    // base URL / key configured in a `.env` file is honored here exactly as the run path honors it.
+    let (base, key) = gateway_env()?;
+    let p = auto_provider::LiteLlmProvider::new(base, key);
+    for id in p
+        .list_models()
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+    {
         println!("{id}");
     }
     Ok(())
 }
 
+/// `doctor` is the command a user runs when something is wrong, so it names the gateway it would
+/// actually talk to and where that setting came from — "why is it talking to localhost?" was not
+/// answerable from this output before (`HARNESS_BEHAVIOR.md` A4/A6). The key's *presence* and
+/// *source* are reported; its value never is.
 fn doctor() -> Result<()> {
     let caps = autocode::sandbox().capabilities();
     println!("sandbox backend : {}", caps.name);
@@ -417,9 +610,57 @@ fn doctor() -> Result<()> {
             "full"
         }
     );
+    let base = autocode::envfile::var("LITELLM_BASE_URL")
+        .unwrap_or_else(|| DEFAULT_GATEWAY_BASE.to_string());
+    println!(
+        "gateway base    : {base}  (from {})",
+        env_source("LITELLM_BASE_URL")
+    );
     println!(
         "gateway key set : {}",
-        std::env::var("LITELLM_MASTER_KEY").is_ok()
+        match autocode::envfile::var("LITELLM_MASTER_KEY") {
+            Some(_) => format!("true (from {})", env_source("LITELLM_MASTER_KEY")),
+            None => "false".to_string(),
+        }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dotenv_assignment_is_recognized_by_name_only() {
+        let text = "\
+# a comment\n\
+\n\
+OTHER=1\n\
+export LITELLM_BASE_URL=http://192.168.0.157:4000\n\
+  SPACED  = value\n\
+#LITELLM_MASTER_KEY=commented-out\n\
+NOEQUALS\n";
+        assert!(
+            defines_key(text, "LITELLM_BASE_URL"),
+            "export prefix tolerated"
+        );
+        assert!(
+            defines_key(text, "SPACED"),
+            "padding around the key ignored"
+        );
+        assert!(
+            !defines_key(text, "LITELLM_MASTER_KEY"),
+            "a comment defines nothing"
+        );
+        assert!(!defines_key(text, "NOEQUALS"));
+        assert!(!defines_key(text, "ABSENT"));
+    }
+
+    #[test]
+    fn an_unset_key_reports_the_default_source() {
+        // Nothing in the process env and (barring a `.env` that names it) nothing in a file.
+        assert_eq!(env_source("AUTOCODE_TEST_SURELY_UNSET_XYZZY"), "default");
+        // PATH is always in the process env, so provenance must say so.
+        assert_eq!(env_source("PATH"), "env");
+    }
 }

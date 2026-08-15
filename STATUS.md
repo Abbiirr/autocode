@@ -12,6 +12,101 @@ this header block.
 
 ---
 
+## 2026-08-15 - WINDOWS COMPUTER MUTATION FAIL-CLOSED CORRECTION
+
+- Review found that the earlier two-phase approval used pending JSON and approval markers under
+  the model-writable workspace. A command could forge a marker or alter a request after review, so
+  that mechanism was not a trustworthy human-approval boundary.
+- The stable Windows MCP surface is now observation-only: status, allowlisted app discovery,
+  bounded UI Automation inspection, and application-window screenshots. Prepare/execute mutation
+  tools are neither advertised nor dispatched, and Autocode no longer trusts server-side approval
+  for this provider.
+- Invoke, Value, click, keyboard, restricted-YOLO, and approval/resume execution remain blocked
+  until a guarded out-of-band broker binds approval to the exact action without model-writable
+  files. The 2026-08-11 entry below is retained as history and is superseded by this correction.
+
+## 2026-08-11 - SAFE WINDOWS COMPUTER USE FOUNDATION LANDED
+
+- Registered the installed Playwright MCP in isolated, structured-snapshot mode and added a local
+  Windows stdio MCP provider with six tools for status, app discovery, UI Automation inspection,
+  bounded window screenshots, and two-phase Invoke/Value actions with element-scoped mouse and
+  plain-text keyboard fallbacks.
+- Added a fail-closed application allowlist, CAPTCHA/credential/payment-code hard denials,
+  confirmation for sensitive actions, redacted expiring requests, restricted YOLO, one-shot
+  approvals, emergency stop/resume, and append-only JSONL auditing.
+- Human controls are available in the TUI through `/computer requests|approve|deny|stop|resume`;
+  the model cannot create its own approval marker.
+- Live safe acceptance: disposable Notepad was discovered, inspected, and captured to a 1438x673
+  PNG; no click/type occurred and the exact process was closed. Windows MCP contract and focused
+  Rust approval/config/TUI tests pass; `cargo check --all-targets -j 1` passes.
+- Browser mutation remains intentionally staged: Playwright documents that origin options are not
+  a security boundary and do not cover redirects. No hard website-allowlist parity is claimed yet.
+
+## 2026-08-11 - TUI harness parity slice: completion, background agents, wake jobs, stations
+
+- Audited the interactive surface against current official Codex, Claude Code, OpenCode, and Pi
+  documentation; the claim-bounded matrix is `docs/TUI-HARNESS-PARITY-2026-08-11.md`.
+- Added a slash command palette with filtering, arrow selection, and Tab insertion.
+- Added background policy-tightened child agents: `/agent ...`, `/agents`, and
+  `/agents cancel <id>`. Stable lifecycle state is visible and results enter parent history once.
+- Added session-scoped `/wake`, `/loop`, and `/tasks`, plus durable append-only station messaging
+  through `/station`, `/stations`, `/send`, `/inbox`, and automatic idle polling.
+- Current source passes `cargo check --all-targets -j 1`. The pre-registry library executable
+  passed 217 tests (0 failed, 1 ignored); the final focused test link is blocked by Windows
+  `LNK1318 Unexpected PDB error; LIMIT (12)` under current resource pressure.
+- Deployment boundary: the globally installed executable remains the older build. A release build
+  was stopped when K: ran low on space and partial outputs were quarantined without replacing it.
+
+## 2026-08-10 ~22:0x — fix round LANDED + INSTALLED: Windows spawn, chat framing, honesty, demangle, .env
+
+- **All fixes from the behavior docs' top candidates are in the installed binary (21:50)**,
+  full suite 235 green. Live-verified post-install:
+  - **VERIFY lives on Windows**: new `src/sandbox_win.rs` (`windows-process (no OS
+    confinement)`, honest reduced-guarantees, env-allowlisted children, tree-kill timeout,
+    PATH×PATHEXT). Proven end-to-end: `run_command("python",["--version"])` →
+    `is_error:false` → model observed `Python 3.12.4`. Old NullSandbox refusal is gone.
+  - **Report honesty**: `verified=/finished=` printed, `edits_attempted=` labels, non-zero
+    exit on hard error, `--workspace <missing>` = exit 2 (was: silent cwd fallback).
+  - **Git Bash demangle**: `/plan …` recovered with a printed note + MSYS_NO_PATHCONV hint
+    (live-verified from Git Bash).
+  - **.env detection** (`src/envfile.rs` facade: env > ./.env > ~/.autocode/.env) wired into
+    gateway + doctor + models; doctor now prints gateway base + source.
+  - **Chat framing** (TUI-only `chat_mode` + system addendum; run/bench byte-identical) —
+    unit-tested; live TUI confirmation pending a real terminal session.
+  - Endpoint routing (`[endpoints.*]`, `name/model`) also ships in this binary.
+- **New (pre-existing) bug isolated by the fix**: the `bash` baseline profile hardcodes
+  `/bin/bash -c` — unusable on Windows; now fails with an actionable not-found instead of a
+  generic denial. LAN gateway's `fast`/`coding` are small local models — plan-loop/empty
+  final_text on multi-step tasks is model quality, not harness regression.
+- `docs/SESSION-HANDOFF-2026-08-10.md` NEXT STEPS 1-5 complete; 6 partially (this entry);
+  7 open (behavior-doc verdict flips, ConPTY e2e rig, doc-expansion resume, Windows
+  zip/installer + CI).
+
+## 2026-08-10 ~09:xx — bare `autocode` = interactive TUI; gateway env fixed; chat-turn cost case study
+
+- **Interactive terminal session shipped** (`src/tui/{state,render,app}.rs`, ~1.6k lines + 20
+  unit tests): bare `autocode` (TTY-gated; piped I/O still prints usage) opens a streaming
+  session — one kernel session/event chain for the whole sitting, multi-turn history on
+  `Agent` (bounded, repo-map sent once), Esc interrupt (drop-the-future cancel), ↑/↓ prompt
+  recall, Alt+Enter multiline, `/models` (aliases + live gateway list), alias-resolving
+  `/model`, `/clear`, skills via the shared `slash::dispatch`. Screen state is a pure fold of
+  kernel events (tool lines show plaintext target + classify band off `EffectClassified`).
+  VC-AC-1 re-verified (`cargo tree`: no `auto-core` package). 203 tests green; fixed a
+  pre-existing frame-ordering race in `tests/agentd_bridge.rs` (assertions unchanged).
+- **Gateway misconfig root-caused**: user env had `LITELLM_URL` (a name nothing reads, with a
+  stray `/v1`) while the code default `localhost:4000` pointed at a dead port. Set
+  `LITELLM_BASE_URL=http://192.168.0.157:4000` (User scope, via setx); `autocode models` now
+  lists the LAN gateway's 12 aliases. Note: new terminals only — Windows Terminal tabs
+  inherit the app process env.
+- **"40,099 tokens for a hello"** — full case study in `docs/TUI-CONVERSATIONAL-TURNS.md`:
+  AUTOCODE_SYSTEM mandates repo inspection + apply-gate retries ×2 + home-dir workspace
+  (4,000-line `list_files` cap, twice, transcript re-sent per round) ⇒ 5 rounds/40k tokens
+  for a greeting. Fix queued: TUI-only chat framing (skip apply/verify nudges on
+  conversational turns + `augment_system` addendum); `run`/bench discipline untouched.
+- In flight: named-endpoint routing (`[endpoints.*]` config → `name/model` ids, dormant
+  unless configured) and workspace `.env` detection (read-side facade; `unsafe_code=deny`
+  rules out `set_var`).
+
 ## 2026-07-13 ~21:3x — 62-min soak: sustained-use stability PASS (all 3 procs), leak fixes hold
 
 - **Scope**: no source changes. Private stack (agentd :41330, standalone serve :41331, native

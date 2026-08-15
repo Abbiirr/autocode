@@ -1,0 +1,15 @@
+{
+  "allowed_apps": ["notepad"],
+  "yolo": false,
+  "approval_ttl_seconds": 600,
+  "max_tree_elements": 200,
+  "blocked_terms": [
+    "captcha", "recaptcha", "hcaptcha", "turnstile", "cloudflare challenge",
+    "password", "passcode", "one-time code", "one time code", "otp",
+    "security code", "card number", "cvv", "cvc"
+  ],
+  "sensitive_action_terms": [
+    "buy", "purchase", "pay", "checkout", "place order", "submit", "send",
+    "publish", "post", "delete", "remove", "uninstall", "transfer", "confirm"
+  ]
+}

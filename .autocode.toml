@@ -1,0 +1,38 @@
+[mcp_servers.windows_computer]
+command = "powershell.exe"
+args = [
+  "-NoProfile",
+  "-File",
+  "tools/windows-mcp/server.ps1",
+  "-Workspace",
+  ".",
+  "-Policy",
+  "policy.json"
+]
+cwd = "."
+enabled = true
+required = false
+startup_timeout_sec = 10
+tool_timeout_sec = 30
+server_enforced_approval = false
+
+[mcp_servers.playwright]
+command = "playwright-mcp.cmd"
+args = [
+  "--isolated",
+  "--block-service-workers",
+  "--image-responses",
+  "omit",
+  "--snapshot-mode",
+  "full",
+  "--output-dir",
+  ".auto/playwright-mcp",
+  "--output-mode",
+  "file"
+]
+cwd = "."
+enabled = true
+required = false
+startup_timeout_sec = 15
+tool_timeout_sec = 90
+server_enforced_approval = false

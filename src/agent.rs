@@ -17,15 +17,17 @@ use auto_events::event::{
 };
 use auto_events::{EmitCtx, Hash, new_ulid};
 use auto_policy::sandbox::SandboxAdapter;
-use auto_policy::{ResolvedPolicy, SecretRegistry};
+use auto_policy::{ResolvedPolicy, SandboxMode, SecretRegistry};
 use auto_session::Session;
 use auto_tool::{Tool, ToolOutcome};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use crate::config::Config;
 use crate::context;
 use crate::exec::AutoCtx;
 use crate::gateway::{Gateway, Msg, StreamDelta, ToolCall as GwToolCall, ToolSpec};
+use crate::mcp_client;
 use crate::prompts;
 use crate::tools;
 
@@ -108,7 +110,11 @@ fn verified_from(edits: u32, successful_command: bool) -> Option<bool> {
 /// that actually matched one of them counts; an empty `verify` list keeps the old, permissive
 /// behavior unchanged (nothing configured to hold the run to). Pure so it is directly
 /// unit-testable.
-fn verify_signal(any_successful_command: bool, matched_configured_verify: bool, verify_configured: bool) -> bool {
+fn verify_signal(
+    any_successful_command: bool,
+    matched_configured_verify: bool,
+    verify_configured: bool,
+) -> bool {
     if verify_configured {
         matched_configured_verify
     } else {
@@ -124,7 +130,10 @@ fn verify_signal(any_successful_command: bool, matched_configured_verify: bool, 
 /// not replayed.
 fn command_text(name: &str, args: &Value) -> Option<String> {
     match name {
-        "bash" => args.get("command").and_then(Value::as_str).map(str::to_string),
+        "bash" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         "run_command" => {
             let program = args.get("program").and_then(Value::as_str)?;
             let argv = tools::parse_command_args(args).unwrap_or_default();
@@ -194,6 +203,58 @@ fn finish_gate(
     }
 }
 
+fn turn_finish_gate(
+    chat_mode: bool,
+    task_requires_edit: bool,
+    applied_edits: u32,
+    successful_command: bool,
+    apply_nudges: u32,
+    verify_nudged: bool,
+) -> FinishGate {
+    if chat_mode || !task_requires_edit {
+        return FinishGate::Finish;
+    }
+    finish_gate(
+        applied_edits,
+        successful_command,
+        apply_nudges,
+        verify_nudged,
+    )
+}
+
+fn task_requests_edit(task: &str) -> bool {
+    let task = task.to_lowercase();
+    [
+        "fix",
+        "implement",
+        "add",
+        "change",
+        "modify",
+        "edit",
+        "update",
+        "refactor",
+        "migrat",
+        "create",
+        "write",
+        "remove",
+        "delete",
+        "rename",
+        "replace",
+        "patch",
+        "repair",
+        "correct",
+        "make",
+        "upgrade",
+        "bump",
+        "stage",
+        "restore",
+        "rework",
+        "resolve",
+    ]
+    .iter()
+    .any(|word| word_leading_boundary_contains(&task, word))
+}
+
 /// Fan-out threshold for the ceiling-task routing trigger (Fix 4): the number of distinct
 /// file-shaped tokens a task instruction must name before it counts as the "solution touches many
 /// files" signal (`NATIVE-FAILURE-ANALYSIS.md`: "single file, ≤15 diff lines... harness-losable"
@@ -219,9 +280,7 @@ fn looks_like_file_token(tok: &str) -> bool {
     }
     match tok.rsplit_once('/') {
         Some((_, last_segment)) => {
-            !last_segment.is_empty()
-                && last_segment.contains('.')
-                && !last_segment.starts_with('.')
+            !last_segment.is_empty() && last_segment.contains('.') && !last_segment.starts_with('.')
         }
         None => false,
     }
@@ -256,7 +315,10 @@ fn word_leading_boundary_contains(haystack: &str, needle: &str) -> bool {
     let mut start = 0;
     while let Some(rel) = haystack[start..].find(needle) {
         let idx = start + rel;
-        let before_is_alnum = haystack[..idx].chars().next_back().is_some_and(char::is_alphanumeric);
+        let before_is_alnum = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
         if !before_is_alnum {
             return true;
         }
@@ -300,7 +362,12 @@ fn ceiling_trigger(task: &str) -> bool {
 /// per run — `already_used` — and only when the model that just failed really is the routed one
 /// and differs from the base (a no-op route, e.g. base == route target, never triggers a
 /// fallback event because there is nothing to fall back from).
-fn should_fallback_from_route(current_model: &str, route_model: &str, base_model: &str, already_used: bool) -> bool {
+fn should_fallback_from_route(
+    current_model: &str,
+    route_model: &str,
+    base_model: &str,
+    already_used: bool,
+) -> bool {
     !already_used && current_model == route_model && current_model != base_model
 }
 
@@ -314,7 +381,12 @@ fn cap_content(s: &str, max: usize) -> String {
     while !s.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}…[truncated {} of {} bytes]", &s[..cut], s.len() - cut, s.len())
+    format!(
+        "{}…[truncated {} of {} bytes]",
+        &s[..cut],
+        s.len() - cut,
+        s.len()
+    )
 }
 
 /// Cap on the pinned plan reminder re-injected every round (see [`render_plan_pin`]) — a long
@@ -351,6 +423,8 @@ pub struct Agent {
     model: String,
     tools: Vec<Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,
+    mcp_loaded: bool,
+    mcp_tool_ids: HashSet<String>,
     policy: ResolvedPolicy,
     sandbox: Arc<dyn SandboxAdapter>,
     secrets: SecretRegistry,
@@ -409,7 +483,13 @@ pub struct Agent {
     /// successful command counted. Non-empty narrows `RunReport.verified`/the verify-gate to
     /// require one of THESE commands specifically (see [`verify_signal`]).
     verify_commands: Vec<String>,
+    history: Vec<Msg>,
+    turn_system: Option<String>,
+    base_sandbox: auto_policy::SandboxMode,
+    chat_mode: bool,
 }
+
+const HISTORY_TURNS: usize = 16;
 
 /// Read a boolean env toggle (`1`/`true`), defaulting to `false`. Behavior-affecting toggles are
 /// read once at construction so every entry point (CLI `run`, `serve` chat, bench lane) honors them.
@@ -449,7 +529,10 @@ impl Agent {
                 false,
             ),
         };
-        let specs: Vec<ToolSpec> = tool_set.iter().map(|t| tools::to_spec(t.as_ref())).collect();
+        let specs: Vec<ToolSpec> = tool_set
+            .iter()
+            .map(|t| tools::to_spec(t.as_ref()))
+            .collect();
         let memory = if use_context {
             context::load_memory(&workspace)
         } else {
@@ -462,12 +545,15 @@ impl Agent {
         };
         let hooks = crate::hooks::load(&workspace);
         let model = model.into();
+        let base_sandbox = policy.sandbox;
         Self {
             gateway,
             base_model: model.clone(),
             model,
             tools: tool_set,
             specs,
+            mcp_loaded: false,
+            mcp_tool_ids: HashSet::new(),
             policy,
             sandbox,
             secrets: SecretRegistry::new(),
@@ -492,7 +578,60 @@ impl Agent {
                 .unwrap_or_else(|_| "bench_large".into()),
             route_fallback_used: false,
             verify_commands: Vec::new(),
+            history: Vec::new(),
+            turn_system: None,
+            base_sandbox,
+            chat_mode: false,
         }
+    }
+
+    pub fn set_chat_mode(&mut self, on: bool) {
+        self.chat_mode = on;
+    }
+
+    pub fn set_turn_system(&mut self, text: Option<String>) {
+        self.turn_system = text;
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        let model = model.into();
+        self.base_model = model.clone();
+        self.model = model;
+    }
+
+    pub fn set_read_only(&mut self, on: bool) {
+        self.policy.sandbox = if on {
+            auto_policy::SandboxMode::ReadOnly
+        } else {
+            self.base_sandbox
+        };
+    }
+
+    /// The widest sandbox mode this agent was built with. Child agents use this value as a hard
+    /// ceiling, so exposing it does not grant or widen authority.
+    pub fn sandbox_mode(&self) -> auto_policy::SandboxMode {
+        self.base_sandbox
+    }
+
+    pub fn push_history(&mut self, user: &str, assistant: &str) {
+        self.history.push(Msg::User(user.to_string()));
+        self.history.push(Msg::Assistant {
+            text: assistant.to_string(),
+            tool_calls: Vec::new(),
+        });
+        let max_msgs = HISTORY_TURNS * 2;
+        if self.history.len() > max_msgs {
+            let drop = self.history.len() - max_msgs;
+            self.history.drain(..drop);
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 
     /// Set the project's configured verify commands (`Config.verify`) — narrows
@@ -578,9 +717,10 @@ impl Agent {
             let _ = self.session.append(
                 Event::RetryClassified {
                     class: RetryClass::HarnessFault,
-                    detail: "verify-gated retry: first attempt finished unverified — one fresh-context \
+                    detail:
+                        "verify-gated retry: first attempt finished unverified — one fresh-context \
                              retry against the same workspace"
-                        .into(),
+                            .into(),
                 },
                 &EmitCtx::turn(new_ulid()),
             );
@@ -594,6 +734,7 @@ impl Agent {
             }
         };
         self.model = self.base_model.clone();
+        self.turn_system = None;
         result
     }
 
@@ -642,12 +783,21 @@ impl Agent {
             turn_id,
         );
 
+        // History deliberately stores the raw user/assistant exchange rather than a copy of the
+        // repository map. Re-attach the current map to the ephemeral request every turn so a
+        // stateless gateway still sees repository context after turn one without growing history.
         let user0 = if self.use_context {
             format!("{}\n\n# Task\n{task}", self.repo_map)
         } else {
             task.to_string()
         };
-        let mut msgs = vec![Msg::System(self.system_prompt.clone()), Msg::User(user0)];
+        let system = match &self.turn_system {
+            Some(extra) => format!("{}\n\n{extra}", self.system_prompt),
+            None => self.system_prompt.clone(),
+        };
+        let mut msgs = vec![Msg::System(system)];
+        msgs.extend(self.history.iter().cloned());
+        msgs.push(Msg::User(user0));
         // Fed to the context Assembler each round (`context::plan_and_emit`) as the evictable
         // tool-observation fragments — exactly the bytes in the matching `msgs[.]` `Msg::Tool`
         // entry, so the Assembler's budget accounting matches what the request actually spends.
@@ -671,6 +821,18 @@ impl Agent {
         let mut applied_edits = 0u32;
         let mut apply_nudges = 0u32;
         let mut verify_nudged = false;
+        let task_requires_edit =
+            task_requests_edit(task) && self.policy.sandbox != auto_policy::SandboxMode::ReadOnly;
+        const MAX_IDENTICAL_TOOL_ROUNDS: u32 = 3;
+        // A model can evade an identical-call detector by cycling through several tools while
+        // making no attempt to answer (the browser harness exposed this as navigate/snapshot/type
+        // churn). Bound the whole tool-only streak too, then reserve a tool-free round in which
+        // the model must synthesize from the observations it already has.
+        const MAX_TOOL_ONLY_ROUNDS: u32 = 8;
+        let mut last_tool_fingerprint: Option<String> = None;
+        let mut identical_tool_rounds = 0u32;
+        let mut tool_only_rounds = 0u32;
+        let mut force_synthesis = false;
         // The latest ACCEPTED `propose_plan` snapshot, rendered for re-injection (item 4). Kept
         // separate from `msgs` so every round replaces last round's reminder instead of
         // accumulating one per round into the persisted history.
@@ -681,6 +843,24 @@ impl Agent {
             ..Default::default()
         };
 
+        let mcp_ready = if let Err(error) = self
+            .load_mcp_tools(&Config::load(&self.workspace), &tctx)
+            .await
+        {
+            let _ = self.session.append(
+                Event::Error {
+                    scope: auto_events::event::ErrorScope::Provider,
+                    code: "mcp-tools".into(),
+                    message: error.clone(),
+                },
+                &tctx,
+            );
+            report.error = Some(error);
+            false
+        } else {
+            true
+        };
+
         // Manual round counter (not a `for _ in 0..max_rounds`): the honest-failure fallback
         // below must retry the SAME round rather than consuming one — with `max_rounds == 1` a
         // plain range-for would exhaust the only iteration on the routed model's failure and the
@@ -689,8 +869,15 @@ impl Agent {
         // every other branch (nudge/finish/error) keeps the exact budget accounting a range-for
         // would have given it.
         let mut round = 0u32;
-        while round < self.max_rounds {
+        while mcp_ready && round < self.max_rounds {
             round += 1;
+            // Reserve the final configured model call for synthesis once at least one tool round
+            // has run. Setting this after the final dispatch is too late: the loop has no call
+            // left in which the model can answer.
+            if !force_synthesis && tool_only_rounds > 0 && round == self.max_rounds {
+                force_synthesis = true;
+                msgs.push(Msg::User(prompts::SYNTHESIS_NUDGE.to_string()));
+            }
             if self.use_context {
                 let plan = context::plan_and_emit(
                     &self.session,
@@ -747,11 +934,12 @@ impl Agent {
             // accumulate into the identical `ChatResult`; only text is surfaced live (the
             // kernel's `ChunkDelta::ToolCall` id is a Ulid, provider tool-call ids are opaque
             // strings — so per-fragment tool-call chunks are a deliberate v0 boundary).
+            let round_specs: &[ToolSpec] = if force_synthesis { &[] } else { &self.specs };
             let call = if self.stream {
                 let sess = &self.session;
                 let cctx = corr_ctx(turn_id, corr);
                 self.gateway
-                    .chat_stream(&self.model, send_msgs, &self.specs, self.max_tokens, |d| {
+                    .chat_stream(&self.model, send_msgs, round_specs, self.max_tokens, |d| {
                         if let StreamDelta::Text(text) = d {
                             let _ = sess.append(
                                 Event::ModelChunk {
@@ -765,7 +953,7 @@ impl Agent {
                     .await
             } else {
                 self.gateway
-                    .chat(&self.model, send_msgs, &self.specs, self.max_tokens)
+                    .chat(&self.model, send_msgs, round_specs, self.max_tokens)
                     .await
             };
             let res = match call {
@@ -851,7 +1039,14 @@ impl Agent {
                         verify_command_matched,
                         !self.verify_commands.is_empty(),
                     );
-                    match finish_gate(applied_edits, verified, apply_nudges, verify_nudged) {
+                    match turn_finish_gate(
+                        self.chat_mode,
+                        task_requires_edit,
+                        applied_edits,
+                        verified,
+                        apply_nudges,
+                        verify_nudged,
+                    ) {
                         FinishGate::NudgeApply => {
                             apply_nudges += 1;
                             let _ = self.session.append(
@@ -896,6 +1091,33 @@ impl Agent {
             // BEFORE dispatch — split recoverable ones into clean individual calls so the model is
             // never blinded by a null-param read.
             let tcs = self.expand_batched_calls(res.tool_calls.clone(), turn_id);
+            if force_synthesis {
+                msgs.push(Msg::Assistant {
+                    text: res.text,
+                    tool_calls: tcs.clone(),
+                });
+                for tc in &tcs {
+                    report.tool_calls += 1;
+                    msgs.push(Msg::Tool {
+                        call_id: tc.id.clone(),
+                        content: "tool call rejected: tools are disabled for the final synthesis round; answer from the existing results".into(),
+                    });
+                }
+                msgs.push(Msg::User(prompts::SYNTHESIS_NUDGE.to_string()));
+                continue;
+            }
+            let tool_fingerprint = tcs
+                .iter()
+                .map(|tc| format!("{}\u{0}{}", tc.name, tc.arguments))
+                .collect::<Vec<_>>()
+                .join("\u{1}");
+            if last_tool_fingerprint.as_deref() == Some(tool_fingerprint.as_str()) {
+                identical_tool_rounds += 1;
+            } else {
+                last_tool_fingerprint = Some(tool_fingerprint);
+                identical_tool_rounds = 1;
+            }
+            tool_only_rounds += 1;
             msgs.push(Msg::Assistant {
                 text: res.text,
                 tool_calls: tcs.clone(),
@@ -985,7 +1207,10 @@ impl Agent {
                 let mut entry = stats.unwrap_or_else(|| json!({}));
                 if self.capture_content {
                     if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("args_content".into(), json!(cap_content(&tc.arguments, 4096)));
+                        obj.insert(
+                            "args_content".into(),
+                            json!(cap_content(&tc.arguments, 4096)),
+                        );
                         obj.insert("result_content".into(), json!(cap_content(&text, 4096)));
                     }
                 }
@@ -1024,6 +1249,19 @@ impl Agent {
                     content: fed,
                 });
             }
+            if identical_tool_rounds >= MAX_IDENTICAL_TOOL_ROUNDS
+                || tool_only_rounds >= MAX_TOOL_ONLY_ROUNDS
+            {
+                force_synthesis = true;
+                msgs.push(Msg::User(prompts::SYNTHESIS_NUDGE.to_string()));
+            }
+        }
+
+        if !report.finished && report.error.is_none() {
+            report.error = Some(format!(
+                "round limit exceeded after {} model rounds without a final answer",
+                report.rounds
+            ));
         }
 
         crate::hooks::fire(
@@ -1035,9 +1273,20 @@ impl Agent {
             &self.workspace,
             turn_id,
         );
+        let terminal_finish = if report.finished {
+            FinishReason::Stop
+        } else if report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("round limit exceeded"))
+        {
+            FinishReason::Length
+        } else {
+            FinishReason::Error
+        };
         let _ = self.session.append(
             Event::TurnCompleted {
-                finish: FinishReason::Stop,
+                finish: terminal_finish,
             },
             &tctx,
         );
@@ -1057,6 +1306,51 @@ impl Agent {
         // if it isn't the one that actually finished it).
         report.model = self.model.clone();
         report
+    }
+
+    async fn load_mcp_tools(&mut self, cfg: &Config, tctx: &EmitCtx) -> Result<(), String> {
+        if self.mcp_loaded {
+            return Ok(());
+        }
+
+        let options = mcp_client::McpClientOptions {
+            danger_full_access: self.policy.sandbox == SandboxMode::DangerFullAccess,
+        };
+        let loaded = match mcp_client::load_configured_tools(cfg, &self.workspace, options).await {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(format!("required MCP server failed: {error}")),
+        };
+        for warning in loaded.warnings {
+            crate::debuglog::record("mcp", "tool-load-warning", &json!({ "warning": warning }));
+            let _ = self.session.append(
+                Event::RetryClassified {
+                    class: RetryClass::ModelFault,
+                    detail: format!("mcp warning: {warning}"),
+                },
+                tctx,
+            );
+        }
+        // A previous partial load is replaced, not extended, when an optional server is retried.
+        // This drops the old client processes and prevents duplicate model-visible tool names.
+        if !self.mcp_tool_ids.is_empty() {
+            self.tools
+                .retain(|tool| !self.mcp_tool_ids.contains(&tool.id().0));
+            self.mcp_tool_ids.clear();
+        }
+        if !loaded.tools.is_empty() {
+            self.mcp_tool_ids
+                .extend(loaded.tools.iter().map(|tool| tool.id().0));
+            self.tools.extend(loaded.tools);
+            self.specs = self
+                .tools
+                .iter()
+                .map(|tool| tools::to_spec(tool.as_ref()))
+                .collect();
+        }
+        // Descriptor-safety warnings are stable and do not merit reconnecting every turn. An
+        // unavailable optional server can recover, so only that condition leaves loading open.
+        self.mcp_loaded = loaded.optional_failures == 0;
+        Ok(())
     }
 
     /// The tool names advertised to the model this run (for batched-call detection).
@@ -1113,7 +1407,11 @@ impl Agent {
         out
     }
 
-    async fn dispatch(&self, tc: &GwToolCall, turn_id: Ulid) -> (String, bool, Option<ToolOutcome>) {
+    async fn dispatch(
+        &self,
+        tc: &GwToolCall,
+        turn_id: Ulid,
+    ) -> (String, bool, Option<ToolOutcome>) {
         let Some(tool) = self.tools.iter().find(|t| t.id().0 == tc.name).cloned() else {
             // Cluster 2 / B3 Fix 2+6: a concatenated batch reaches here because its arguments
             // could not be cleanly recovered. Reject with a structured, retryable instruction
@@ -1121,7 +1419,11 @@ impl Agent {
             // homogeneous self-repeat and heterogeneous shapes (read_fileedit_file).
             let known = self.known_tool_names();
             if let Some(parts) = tools::detect_concatenated_tools(&tc.name, &known) {
-                log_toolcall(tc, "concatenated_split_hint", json!({"parts": parts, "known": known}));
+                log_toolcall(
+                    tc,
+                    "concatenated_split_hint",
+                    json!({"parts": parts, "known": known}),
+                );
                 return (tools::concatenated_call_hint(&tc.name, &parts), true, None);
             }
             // Fix 6: even when the name does not partition cleanly, ≥2 known tool names embedded
@@ -1174,7 +1476,11 @@ impl Agent {
         match tool.call(args, &ctx).await {
             Ok(o) => {
                 if o.is_error {
-                    log_toolcall(tc, "tool_reported_error", json!({"output": truncate_for_log(&render_outcome(&o))}));
+                    log_toolcall(
+                        tc,
+                        "tool_reported_error",
+                        json!({"output": truncate_for_log(&render_outcome(&o))}),
+                    );
                 }
                 (render_outcome(&o), o.is_error, Some(o))
             }
@@ -1476,8 +1782,10 @@ fn apply_evictions(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+    use crate::config::{Config, McpServerConfig};
     use auto_events::event::ConfigVersionId;
     use auto_session::SessionStore;
     use auto_tool::Block;
@@ -1556,7 +1864,10 @@ mod tests {
         // A malformed `args` degrades to just the program name rather than failing outright —
         // this text is only ever used for a prefix match, never replayed.
         assert_eq!(
-            command_text("run_command", &json!({ "program": "cargo", "args": "test" })),
+            command_text(
+                "run_command",
+                &json!({ "program": "cargo", "args": "test" })
+            ),
             Some("cargo".to_string())
         );
         assert_eq!(command_text("read_file", &json!({ "path": "a.rs" })), None);
@@ -1572,6 +1883,202 @@ mod tests {
         // satisfy a configured verify command.
         assert!(!command_matches_verify("ls", &verify));
         assert!(!command_matches_verify("cargo build", &verify));
+    }
+
+    fn mock_mcp_config(required: bool, tool_timeout_sec: u64) -> Config {
+        let command = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut config = Config::default();
+        config.mcp_servers.insert(
+            "mock_mcp".into(),
+            McpServerConfig {
+                command,
+                args: vec![
+                    "--exact".into(),
+                    "mcp_client::tests::mock_stdio_server_process".into(),
+                    "--ignored".into(),
+                    "--nocapture".into(),
+                ],
+                cwd: None,
+                enabled: true,
+                required,
+                startup_timeout_sec: 5,
+                tool_timeout_sec,
+                server_enforced_approval: false,
+            },
+        );
+        config
+    }
+
+    fn test_agent(cfg: &Config, workspace: &std::path::Path) -> Agent {
+        let gateway = Gateway::new("http://127.0.0.1:9", "x");
+        let store = crate::open_store(workspace).unwrap();
+        let session = crate::new_session_cfg(&store, cfg).unwrap();
+        Agent::build(
+            Profile::Autocode,
+            "coding",
+            workspace,
+            gateway,
+            session,
+            cfg.policy(workspace),
+            crate::sandbox(),
+            1,
+        )
+    }
+
+    #[tokio::test]
+    async fn autocode_loads_mcp_tools_once_without_duplication() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cfg = mock_mcp_config(true, 2);
+        let mut agent = test_agent(&cfg, workspace.path());
+        let mut specs: Vec<_> = agent.specs.iter().map(|s| s.name.clone()).collect();
+        let before = specs.len();
+        let tctx = corr_ctx(new_ulid(), new_ulid());
+
+        agent
+            .load_mcp_tools(&cfg, &tctx)
+            .await
+            .expect("mock MCP should load");
+        let after_first = agent.specs.len();
+        assert!(
+            after_first > before,
+            "mcp tools should extend advertised specs"
+        );
+        assert!(
+            agent
+                .specs
+                .iter()
+                .any(|s| s.name.starts_with("mcp__mock_mcp__")),
+            "advertised specs should include MCP names"
+        );
+
+        specs = agent.specs.iter().map(|s| s.name.clone()).collect();
+        let len_before_repeat = specs.len();
+        agent
+            .load_mcp_tools(&cfg, &tctx)
+            .await
+            .expect("MCP load should be idempotent");
+        assert_eq!(len_before_repeat, agent.specs.len());
+    }
+
+    #[tokio::test]
+    async fn autocode_required_mcp_failure_is_reported_as_error() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cfg = mock_mcp_config(true, 2);
+        cfg.mcp_servers.get_mut("mock_mcp").unwrap().command = workspace
+            .path()
+            .join("definitely-missing-mcp-server.exe")
+            .to_string_lossy()
+            .into_owned();
+
+        let command = cfg.mcp_servers.get("mock_mcp").unwrap().command.clone();
+        let config_toml = format!(
+            "[mcp_servers.mock_mcp]\ncommand = '{}'\nargs = [\"--exact\", \"mcp_client::tests::mock_stdio_server_process\", \"--ignored\", \"--nocapture\"]\nenabled = true\nrequired = true\nstartup_timeout_sec = 5\ntool_timeout_sec = 2\n",
+            command
+        );
+        std::fs::write(workspace.path().join(".autocode.toml"), config_toml).unwrap();
+
+        let mut agent = test_agent(&cfg, workspace.path());
+        let report = agent.run_once("no-op", new_ulid()).await;
+        assert!(
+            report.error.is_some(),
+            "required MCP startup failure should stop the run"
+        );
+        assert!(
+            report
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("required MCP server"),
+            "{}",
+            report.error.unwrap_or_default()
+        );
+        assert!(
+            report.chain_ok,
+            "failed startup must still finalize a valid event chain"
+        );
+        let events = agent.session.read_all().unwrap();
+        assert!(matches!(
+            events.last().map(|event| &event.kind),
+            Some(Event::TurnCompleted {
+                finish: FinishReason::Error
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn autocode_optional_mcp_failure_is_a_warning_only() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cfg = mock_mcp_config(false, 2);
+        cfg.mcp_servers.get_mut("mock_mcp").unwrap().command = workspace
+            .path()
+            .join("definitely-missing-mcp-server.exe")
+            .to_string_lossy()
+            .into_owned();
+        let mut agent = test_agent(&cfg, workspace.path());
+        let tctx = corr_ctx(new_ulid(), new_ulid());
+        let before = agent.tools.len();
+        agent
+            .load_mcp_tools(&cfg, &tctx)
+            .await
+            .expect("optional MCP should not fail load");
+        assert_eq!(
+            before,
+            agent.tools.len(),
+            "optional MCP failure should not add tools"
+        );
+        assert!(
+            !agent.mcp_loaded,
+            "an unavailable optional server should be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_mcp_retry_replaces_prior_tools_without_duplicates() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cfg = mock_mcp_config(false, 2);
+        cfg.mcp_servers.insert(
+            "missing_optional".into(),
+            McpServerConfig {
+                command: workspace
+                    .path()
+                    .join("definitely-missing-mcp-server.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec![],
+                cwd: None,
+                enabled: true,
+                required: false,
+                startup_timeout_sec: 1,
+                tool_timeout_sec: 1,
+                server_enforced_approval: false,
+            },
+        );
+        let mut agent = test_agent(&cfg, workspace.path());
+        let tctx = corr_ctx(new_ulid(), new_ulid());
+        agent.load_mcp_tools(&cfg, &tctx).await.unwrap();
+        let first: Vec<_> = agent
+            .specs
+            .iter()
+            .filter(|spec| spec.name.starts_with("mcp__mock_mcp__"))
+            .map(|spec| spec.name.clone())
+            .collect();
+        assert!(!first.is_empty());
+        assert!(!agent.mcp_loaded);
+
+        agent.load_mcp_tools(&cfg, &tctx).await.unwrap();
+        let second: Vec<_> = agent
+            .specs
+            .iter()
+            .filter(|spec| spec.name.starts_with("mcp__mock_mcp__"))
+            .map(|spec| spec.name.clone())
+            .collect();
+        assert_eq!(
+            second, first,
+            "retry must replace rather than duplicate MCP tools"
+        );
     }
 
     #[test]
@@ -1608,7 +2115,11 @@ mod tests {
             .collect();
         let plan = json!({ "revision": 1, "steps": steps });
         let rendered = render_plan_pin(&plan).unwrap();
-        assert!(rendered.len() <= PLAN_PIN_CHAR_CAP + 64, "{}", rendered.len());
+        assert!(
+            rendered.len() <= PLAN_PIN_CHAR_CAP + 64,
+            "{}",
+            rendered.len()
+        );
         assert!(rendered.contains("truncated"), "{rendered}");
     }
 
@@ -1617,13 +2128,57 @@ mod tests {
         // No applied edit ⇒ nudge to apply, up to MAX_APPLY_NUDGES, then honor the finish.
         assert_eq!(finish_gate(0, false, 0, false), FinishGate::NudgeApply);
         assert_eq!(finish_gate(0, false, 1, false), FinishGate::NudgeApply);
-        assert_eq!(finish_gate(0, false, MAX_APPLY_NUDGES, false), FinishGate::Finish);
+        assert_eq!(
+            finish_gate(0, false, MAX_APPLY_NUDGES, false),
+            FinishGate::Finish
+        );
         // Edit applied but nothing verified ⇒ nudge to verify once.
         assert_eq!(finish_gate(1, false, 0, false), FinishGate::NudgeVerify);
         // …but only once — after the verify nudge, allow the finish (honest: verified stays false).
         assert_eq!(finish_gate(1, false, 0, true), FinishGate::Finish);
         // Edit applied AND a command succeeded ⇒ honestly verified, finish immediately.
         assert_eq!(finish_gate(3, true, 0, false), FinishGate::Finish);
+    }
+
+    #[test]
+    fn task_mode_only_requires_edits_for_explicit_mutation_tasks() {
+        assert_eq!(
+            turn_finish_gate(false, true, 0, false, 0, false),
+            FinishGate::NudgeApply
+        );
+        assert_eq!(
+            turn_finish_gate(false, false, 0, false, 0, false),
+            FinishGate::Finish
+        );
+        assert_eq!(
+            turn_finish_gate(true, true, 0, false, 0, false),
+            FinishGate::Finish
+        );
+    }
+
+    #[test]
+    fn edit_intent_is_positive_and_does_not_turn_research_into_a_write_task() {
+        assert!(task_requests_edit("fix the failing test in src/lib.rs"));
+        assert!(task_requests_edit("implement a cache and update its tests"));
+        for task in [
+            "repair the parser",
+            "correct the failing assertion",
+            "make the build stable",
+            "upgrade serde",
+            "bump the package version",
+            "stage the necessary changes",
+            "restore the removed behavior",
+            "rework this module",
+            "resolve the regression",
+        ] {
+            assert!(task_requests_edit(task), "missed mutation intent: {task}");
+        }
+        assert!(!task_requests_edit(
+            "search Google for playwright login and report the first result"
+        ));
+        assert!(!task_requests_edit(
+            "inspect the repository and explain the current behavior"
+        ));
     }
 
     #[test]
@@ -1665,9 +2220,15 @@ mod tests {
     #[test]
     fn task_file_fanout_counts_distinct_code_shaped_tokens() {
         // Bare prose has no file mentions.
-        assert_eq!(task_file_fanout("fix the bug where retries swallow the exception"), 0);
+        assert_eq!(
+            task_file_fanout("fix the bug where retries swallow the exception"),
+            0
+        );
         // A single-file bugfix names one file — below the ceiling threshold.
-        assert_eq!(task_file_fanout("fix the off-by-one in src/pagination.rs"), 1);
+        assert_eq!(
+            task_file_fanout("fix the off-by-one in src/pagination.rs"),
+            1
+        );
         // Repeats of the same file are not double-counted.
         assert_eq!(
             task_file_fanout("src/lib.rs imports from src/lib.rs incorrectly"),
@@ -1708,10 +2269,18 @@ mod tests {
     fn task_category_hint_matches_wiped_out_categories_only() {
         // The categories the analysis found wiped out (§A: refactor 0/11, migration 1/10,
         // long-horizon 0/9) hit; an ordinary single-file ask does not.
-        assert!(task_category_hint("Refactor the payment module to use the new client"));
-        assert!(task_category_hint("Migrate the queue from threads to futures"));
-        assert!(task_category_hint("This is a long-horizon task: build a template engine"));
-        assert!(!task_category_hint("fix the retry loop so it re-raises on exhaustion"));
+        assert!(task_category_hint(
+            "Refactor the payment module to use the new client"
+        ));
+        assert!(task_category_hint(
+            "Migrate the queue from threads to futures"
+        ));
+        assert!(task_category_hint(
+            "This is a long-horizon task: build a template engine"
+        ));
+        assert!(!task_category_hint(
+            "fix the retry loop so it re-raises on exhaustion"
+        ));
     }
 
     #[test]
@@ -1729,7 +2298,9 @@ mod tests {
     #[test]
     fn ceiling_trigger_fires_on_fanout_or_category_not_on_ordinary_asks() {
         // Fix 4: "solution touches many files / task category" — either half alone is enough.
-        assert!(ceiling_trigger("touch a.rs, b.rs and c.rs to fix the shared helper"));
+        assert!(ceiling_trigger(
+            "touch a.rs, b.rs and c.rs to fix the shared helper"
+        ));
         assert!(ceiling_trigger("refactor the auth flow"));
         // A plain single-file diagnostic ask — the shape native already wins on — never triggers.
         assert!(!ceiling_trigger(
@@ -1750,14 +2321,34 @@ mod tests {
     #[test]
     fn should_fallback_from_route_fires_once_only_when_routed_model_failed() {
         // Routed model just failed, differs from base, no prior fallback ⇒ fall back.
-        assert!(should_fallback_from_route("bench_large", "bench_large", "coding", false));
+        assert!(should_fallback_from_route(
+            "bench_large",
+            "bench_large",
+            "coding",
+            false
+        ));
         // Already fell back once this run ⇒ never a second time (no infinite retry loop).
-        assert!(!should_fallback_from_route("coding", "bench_large", "coding", true));
+        assert!(!should_fallback_from_route(
+            "coding",
+            "bench_large",
+            "coding",
+            true
+        ));
         // The failing model isn't the routed one (e.g. base model itself failed) ⇒ hard error,
         // no fallback to attempt.
-        assert!(!should_fallback_from_route("coding", "bench_large", "coding", false));
+        assert!(!should_fallback_from_route(
+            "coding",
+            "bench_large",
+            "coding",
+            false
+        ));
         // A no-op route (base already equals the route target) has nothing to fall back to.
-        assert!(!should_fallback_from_route("bench_large", "bench_large", "bench_large", false));
+        assert!(!should_fallback_from_route(
+            "bench_large",
+            "bench_large",
+            "bench_large",
+            false
+        ));
     }
 
     /// A throwaway file-backed session for context-plan tests (B5) — no network, mirrors the
@@ -1819,7 +2410,13 @@ mod tests {
                 "task",
                 &observations,
             );
-            apply_evictions(&plan, &tool_obs, observations.len(), &mut msgs, &mut evicted_idx);
+            apply_evictions(
+                &plan,
+                &tool_obs,
+                observations.len(),
+                &mut msgs,
+                &mut evicted_idx,
+            );
             totals.push(msgs_len(&msgs));
         }
 
@@ -1850,7 +2447,9 @@ mod tests {
         let session = test_session();
         let mut assembler = Assembler::new(1); // budget of ~1 token — maximal pressure
         let turn_id = new_ulid();
-        let observations: Vec<String> = (0..20).map(|i| format!("tool result #{i}").repeat(20)).collect();
+        let observations: Vec<String> = (0..20)
+            .map(|i| format!("tool result #{i}").repeat(20))
+            .collect();
 
         let plan = context::plan_and_emit(
             &session,
@@ -1863,7 +2462,11 @@ mod tests {
             &observations,
         );
 
-        let evicted_ids: Vec<&str> = plan.evicted.iter().map(|(FragmentId(id), _)| id.as_str()).collect();
+        let evicted_ids: Vec<&str> = plan
+            .evicted
+            .iter()
+            .map(|(FragmentId(id), _)| id.as_str())
+            .collect();
         for pinned_id in ["system", "task", "repo_map", "memory:AGENTS.md"] {
             assert!(
                 !evicted_ids.contains(&pinned_id),
@@ -1876,7 +2479,10 @@ mod tests {
         }
         // Under this much pressure at least some tool observations must have been evicted —
         // otherwise the test would not actually be exercising the eviction path.
-        assert!(!plan.evicted.is_empty(), "expected some observations to be evicted");
+        assert!(
+            !plan.evicted.is_empty(),
+            "expected some observations to be evicted"
+        );
     }
 
     /// (c) B5 REQUIREMENT: an evicted observation leaves an honest stub in place — the model can
@@ -1901,7 +2507,10 @@ mod tests {
             loaded: vec![],
             pinned: vec![],
             summarized: vec![],
-            evicted: vec![(FragmentId("obs000000".into()), auto_events::event::EvictReason::Budget)],
+            evicted: vec![(
+                FragmentId("obs000000".into()),
+                auto_events::event::EvictReason::Budget,
+            )],
             tokens_by_class: Default::default(),
             headroom: 0,
             cache_hit_estimate: 0.0,

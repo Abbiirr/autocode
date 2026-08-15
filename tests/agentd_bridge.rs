@@ -17,6 +17,7 @@ type Ide = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Minimal agentd stand-in: verifies the bearer token, greets with `hello`, and answers
 /// `profiles`/`create` with canned frames (create also pushes an unsolicited session event).
+#[allow(clippy::result_large_err)]
 async fn run_mock(listener: tokio::net::TcpListener, token: String) {
     while let Ok((stream, _)) = listener.accept().await {
         let token = token.clone();
@@ -100,7 +101,9 @@ async fn run_mock(listener: tokio::net::TcpListener, token: String) {
                         let from = v.get("from").and_then(Value::as_u64);
                         let to = v.get("to").and_then(Value::as_u64);
                         let diff = match (from, to) {
-                            (Some(f), Some(t)) => format!("diff --git a/app.ts b/app.ts\n+range {f}..{t}\n"),
+                            (Some(f), Some(t)) => {
+                                format!("diff --git a/app.ts b/app.ts\n+range {f}..{t}\n")
+                            }
                             _ => "diff --git a/app.ts b/app.ts\n+checkpoint-changed\n".to_string(),
                         };
                         json!({
@@ -145,7 +148,9 @@ async fn run_mock(listener: tokio::net::TcpListener, token: String) {
                     }
                     // session.resize (and other session.* commands) arrive as {kind:"command", command:{type,...}}.
                     Some("command") => json!({ "kind": "ack", "req_id": req_id }),
-                    _ => json!({ "kind": "error", "req_id": req_id, "code": "unknown_kind", "message": "nope" }),
+                    _ => {
+                        json!({ "kind": "error", "req_id": req_id, "code": "unknown_kind", "message": "nope" })
+                    }
                 };
                 let _ = sink.send(Message::Text(reply.to_string().into())).await;
                 // After creating a session, push an unsolicited event to exercise on_agent_event.
@@ -178,7 +183,9 @@ async fn run_mock(listener: tokio::net::TcpListener, token: String) {
                         .await;
                     let _ = sink
                         .send(Message::Text(
-                            json!({ "kind": "session.removed", "session_id": "S2" }).to_string().into(),
+                            json!({ "kind": "session.removed", "session_id": "S2" })
+                                .to_string()
+                                .into(),
                         ))
                         .await;
                 }
@@ -239,7 +246,9 @@ async fn read_frame(ide: &mut Ide) -> Value {
 
 async fn send_rpc(ide: &mut Ide, id: u64, method: &str, params: Value) {
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-    ide.send(Message::Text(frame.to_string().into())).await.unwrap();
+    ide.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -274,7 +283,10 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
 
     // Wait for the bridge to accept connections.
     for _ in 0..200 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -314,10 +326,21 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
     assert_eq!(health["result"]["profiles"][0]["tested"], true);
     assert_eq!(health["result"]["profiles"][0]["update_available"], true);
 
-    // agent.create → created session, plus the upstream event delivered as on_agent_event.
+    // agent.create → created session, plus the upstream event delivered as on_agent_event, plus the
+    // two unsolicited registry lifecycle broadcasts the mock pushes after create, which must arrive
+    // as on_agent_session notifications: a `created` (carrying the SessionInfo) and a `removed`.
+    //
+    // All four are collected by ONE loop because the upstream send order is not the IDE arrival
+    // order: a notification reaches the IDE sink directly from the bridge reader, while a correlated
+    // reply takes an extra task hop through the pending-request oneshot, so the notifications
+    // routinely overtake the `id:2` reply. Draining them in separate loops would let the first loop
+    // consume the lifecycle frames the second is still waiting for, and the second would block
+    // forever.
     send_rpc(&mut ide, 2, "agent.create", json!({ "profile": "codex" })).await;
     let mut session_id = None;
     let mut got_event = false;
+    let mut got_created = false;
+    let mut got_removed = false;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
         if v.get("id") == Some(&json!(2)) {
@@ -328,19 +351,6 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
             assert_eq!(v["params"]["event"]["type"], "output");
             got_event = true;
         }
-        if session_id.is_some() && got_event {
-            break;
-        }
-    }
-    assert_eq!(session_id.expect("created session"), json!("S1"));
-    assert!(got_event, "expected on_agent_event notification from upstream event frame");
-
-    // The two unsolicited registry lifecycle broadcasts the mock pushed after create must arrive as
-    // on_agent_session notifications: a `created` (carrying the SessionInfo) then a `removed`.
-    let mut got_created = false;
-    let mut got_removed = false;
-    for _ in 0..40 {
-        let v = read_frame(&mut ide).await;
         if v.get("method") == Some(&json!("on_agent_session")) {
             match v["params"]["action"].as_str() {
                 Some("created") => {
@@ -354,16 +364,33 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
                 _ => {}
             }
         }
-        if got_created && got_removed {
+        if session_id.is_some() && got_event && got_created && got_removed {
             break;
         }
     }
-    assert!(got_created, "expected on_agent_session created from a session.created broadcast");
-    assert!(got_removed, "expected on_agent_session removed from a session.removed broadcast");
+    assert_eq!(session_id.expect("created session"), json!("S1"));
+    assert!(
+        got_event,
+        "expected on_agent_event notification from upstream event frame"
+    );
+    assert!(
+        got_created,
+        "expected on_agent_session created from a session.created broadcast"
+    );
+    assert!(
+        got_removed,
+        "expected on_agent_session removed from a session.removed broadcast"
+    );
 
     // agent.resize → proxied to upstream `session.resize` and accepted; the mock echoes the
     // command it received via an on_agent_event so we can assert on the exact upstream framing.
-    send_rpc(&mut ide, 3, "agent.resize", json!({ "session_id": "S1", "cols": 120, "rows": 40 })).await;
+    send_rpc(
+        &mut ide,
+        3,
+        "agent.resize",
+        json!({ "session_id": "S1", "cols": 120, "rows": 40 }),
+    )
+    .await;
     let mut resize_accepted = false;
     let mut echoed_command = None;
     for _ in 0..40 {
@@ -381,7 +408,10 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
             break;
         }
     }
-    assert!(resize_accepted, "expected agent.resize {{accepted: true}} reply");
+    assert!(
+        resize_accepted,
+        "expected agent.resize {{accepted: true}} reply"
+    );
     let echoed_command = echoed_command.expect("expected upstream session.resize command echo");
     assert_eq!(echoed_command["type"], "session.resize");
     assert_eq!(echoed_command["session_id"], "S1");
@@ -389,12 +419,21 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
     assert_eq!(echoed_command["rows"], 40);
 
     // Out-of-range cols/rows are rejected before ever reaching the upstream bridge.
-    send_rpc(&mut ide, 4, "agent.resize", json!({ "session_id": "S1", "cols": 0, "rows": 40 })).await;
+    send_rpc(
+        &mut ide,
+        4,
+        "agent.resize",
+        json!({ "session_id": "S1", "cols": 0, "rows": 40 }),
+    )
+    .await;
     let mut rejected = false;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
         if v.get("id") == Some(&json!(4)) {
-            assert!(v.get("error").is_some(), "expected an error for cols=0, got {v:?}");
+            assert!(
+                v.get("error").is_some(),
+                "expected an error for cols=0, got {v:?}"
+            );
             rejected = true;
             break;
         }
@@ -413,7 +452,10 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
         }
     }
     let diff = diff.expect("agent.diff reply");
-    assert_eq!(diff["result"]["diff"], "diff --git a/app.ts b/app.ts\n+changed\n");
+    assert_eq!(
+        diff["result"]["diff"],
+        "diff --git a/app.ts b/app.ts\n+changed\n"
+    );
     assert_eq!(diff["result"]["truncated"], false);
     assert_eq!(diff["result"]["insertions"], 1);
     assert_eq!(diff["result"]["deletions"], 0);
@@ -422,7 +464,13 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
     assert_eq!(diff["result"]["files"][1]["status"], "??");
 
     // agent.checkpoints → proxied to the upstream `session.checkpoints` query.
-    send_rpc(&mut ide, 6, "agent.checkpoints", json!({ "session_id": "S1" })).await;
+    send_rpc(
+        &mut ide,
+        6,
+        "agent.checkpoints",
+        json!({ "session_id": "S1" }),
+    )
+    .await;
     let mut checkpoints = None;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
@@ -438,7 +486,13 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
     assert_eq!(checkpoints["result"]["checkpoints"][1]["tree"], "jkl012");
 
     // agent.checkpoint_diff with no from/to → upstream default (latest-1 → latest).
-    send_rpc(&mut ide, 7, "agent.checkpoint_diff", json!({ "session_id": "S1" })).await;
+    send_rpc(
+        &mut ide,
+        7,
+        "agent.checkpoint_diff",
+        json!({ "session_id": "S1" }),
+    )
+    .await;
     let mut default_diff = None;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
@@ -448,11 +502,20 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
         }
     }
     let default_diff = default_diff.expect("agent.checkpoint_diff reply (default)");
-    assert_eq!(default_diff["result"]["diff"], "diff --git a/app.ts b/app.ts\n+checkpoint-changed\n");
+    assert_eq!(
+        default_diff["result"]["diff"],
+        "diff --git a/app.ts b/app.ts\n+checkpoint-changed\n"
+    );
 
     // agent.checkpoint_diff with explicit from/to (0 = base_ref is a valid checkpoint number) →
     // both pass through to the upstream query, proven by the canned diff echoing them back.
-    send_rpc(&mut ide, 8, "agent.checkpoint_diff", json!({ "session_id": "S1", "from": 0, "to": 2 })).await;
+    send_rpc(
+        &mut ide,
+        8,
+        "agent.checkpoint_diff",
+        json!({ "session_id": "S1", "from": 0, "to": 2 }),
+    )
+    .await;
     let mut ranged_diff = None;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
@@ -462,27 +525,48 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
         }
     }
     let ranged_diff = ranged_diff.expect("agent.checkpoint_diff reply (ranged)");
-    assert_eq!(ranged_diff["result"]["diff"], "diff --git a/app.ts b/app.ts\n+range 0..2\n");
+    assert_eq!(
+        ranged_diff["result"]["diff"],
+        "diff --git a/app.ts b/app.ts\n+range 0..2\n"
+    );
     assert_eq!(ranged_diff["result"]["insertions"], 2);
     assert_eq!(ranged_diff["result"]["deletions"], 1);
     assert_eq!(ranged_diff["result"]["files"][0]["path"], "app.ts");
 
     // A non-integer `from` is rejected locally before ever reaching the upstream bridge.
-    send_rpc(&mut ide, 9, "agent.checkpoint_diff", json!({ "session_id": "S1", "from": "oops" })).await;
+    send_rpc(
+        &mut ide,
+        9,
+        "agent.checkpoint_diff",
+        json!({ "session_id": "S1", "from": "oops" }),
+    )
+    .await;
     let mut rejected_cp = false;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
         if v.get("id") == Some(&json!(9)) {
-            assert!(v.get("error").is_some(), "expected an error for from=\"oops\", got {v:?}");
+            assert!(
+                v.get("error").is_some(),
+                "expected an error for from=\"oops\", got {v:?}"
+            );
             rejected_cp = true;
             break;
         }
     }
-    assert!(rejected_cp, "expected agent.checkpoint_diff to reject non-integer from");
+    assert!(
+        rejected_cp,
+        "expected agent.checkpoint_diff to reject non-integer from"
+    );
 
     // agent.journal → proxied to the upstream `session.journal` query; the mock encodes the
     // received after_sequence into the page so cursor passthrough is provable.
-    send_rpc(&mut ide, 10, "agent.journal", json!({ "session_id": "S1", "after_sequence": 41 })).await;
+    send_rpc(
+        &mut ide,
+        10,
+        "agent.journal",
+        json!({ "session_id": "S1", "after_sequence": 41 }),
+    )
+    .await;
     let mut journal = None;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
@@ -493,22 +577,37 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
     }
     let journal = journal.expect("agent.journal reply");
     assert_eq!(journal["result"]["events"][0]["sequence"], 42);
-    assert_eq!(journal["result"]["events"][1]["type"], "automation.state.changed");
+    assert_eq!(
+        journal["result"]["events"][1]["type"],
+        "automation.state.changed"
+    );
     assert_eq!(journal["result"]["done"], true);
     assert_eq!(journal["result"]["last_sequence"], 43);
 
     // A non-integer cursor is rejected locally before ever reaching the upstream bridge.
-    send_rpc(&mut ide, 11, "agent.journal", json!({ "session_id": "S1", "after_sequence": -1 })).await;
+    send_rpc(
+        &mut ide,
+        11,
+        "agent.journal",
+        json!({ "session_id": "S1", "after_sequence": -1 }),
+    )
+    .await;
     let mut rejected_journal = false;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
         if v.get("id") == Some(&json!(11)) {
-            assert!(v.get("error").is_some(), "expected an error for after_sequence=-1, got {v:?}");
+            assert!(
+                v.get("error").is_some(),
+                "expected an error for after_sequence=-1, got {v:?}"
+            );
             rejected_journal = true;
             break;
         }
     }
-    assert!(rejected_journal, "expected agent.journal to reject a negative cursor");
+    assert!(
+        rejected_journal,
+        "expected agent.journal to reject a negative cursor"
+    );
 
     // agent.model.change (success) → proxied to the upstream `session.model.change` direct-kind op;
     // ok:true maps to {model, previous_model}, and the daemon's follow-up `session.model.changed`
@@ -566,9 +665,15 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
         }
     }
     let failed = failed.expect("agent.model.change failure reply");
-    assert_eq!(failed["error"]["code"], autocode::agentd::ERR_AGENT_UPSTREAM);
+    assert_eq!(
+        failed["error"]["code"],
+        autocode::agentd::ERR_AGENT_UPSTREAM
+    );
     let msg = failed["error"]["message"].as_str().unwrap_or("");
-    assert!(msg.contains("invalid_model"), "expected daemon code in message, got {msg:?}");
+    assert!(
+        msg.contains("invalid_model"),
+        "expected daemon code in message, got {msg:?}"
+    );
     assert!(
         msg.contains("no-such-model is not in the catalog"),
         "expected daemon message text, got {msg:?}"
@@ -576,15 +681,27 @@ async fn agentd_bridge_proxies_profiles_create_and_events() {
 
     // A missing `model` param is rejected locally before ever reaching the upstream bridge (the
     // same "needs X" bad-params convention as `chat`/`session.model.set`/etc.).
-    send_rpc(&mut ide, 14, "agent.model.change", json!({ "session_id": "S1" })).await;
+    send_rpc(
+        &mut ide,
+        14,
+        "agent.model.change",
+        json!({ "session_id": "S1" }),
+    )
+    .await;
     let mut rejected_model = false;
     for _ in 0..40 {
         let v = read_frame(&mut ide).await;
         if v.get("id") == Some(&json!(14)) {
-            assert!(v.get("error").is_some(), "expected an error for missing model, got {v:?}");
+            assert!(
+                v.get("error").is_some(),
+                "expected an error for missing model, got {v:?}"
+            );
             rejected_model = true;
             break;
         }
     }
-    assert!(rejected_model, "expected agent.model.change to reject a missing model");
+    assert!(
+        rejected_model,
+        "expected agent.model.change to reject a missing model"
+    );
 }

@@ -1,6 +1,10 @@
 /target
+.env
+*.stackdump
 .playwright-mcp/
 .auto/
+/tui_evidence/
+/docs/behavior/shots/
 
 temp-research/
 

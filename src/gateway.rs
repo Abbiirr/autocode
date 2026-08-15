@@ -6,8 +6,12 @@
 //! events) still goes through kernel primitives. Non-streaming: a benchmark wants the whole
 //! response + honest token usage, not incremental rendering.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::config::Config;
 
 /// A message in the OpenAI chat protocol. We keep the full, correct history (including the
 /// assistant's own tool-call turns and the matching tool results) — unlike the kernel's
@@ -16,8 +20,14 @@ use serde_json::{Value, json};
 pub enum Msg {
     System(String),
     User(String),
-    Assistant { text: String, tool_calls: Vec<ToolCall> },
-    Tool { call_id: String, content: String },
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        call_id: String,
+        content: String,
+    },
 }
 
 /// A tool the model asked to call.
@@ -51,6 +61,10 @@ pub struct Gateway {
     base: String,
     key: String,
     client: reqwest::Client,
+    /// Named OpenAI-compatible endpoints (`[endpoints.<name>]`), name → (base_url, key). Empty
+    /// unless [`Gateway::with_endpoints`] was called, so a gateway built without a `Config`
+    /// behaves exactly as it did before named routing existed.
+    endpoints: BTreeMap<String, (String, Option<String>)>,
 }
 
 impl Gateway {
@@ -70,15 +84,60 @@ impl Gateway {
             base: base.into(),
             key: key.into(),
             client,
+            endpoints: BTreeMap::new(),
         }
     }
 
-    /// Same env contract as the kernel (LITELLM_MASTER_KEY + LITELLM_BASE_URL default 4000).
+    /// Teach this gateway the config's named endpoints, so `<name>/<id>` model ids route to
+    /// them. A consuming builder rather than a constructor argument: every call site that has no
+    /// `Config` (and every existing test) keeps a gateway that talks only to the default base.
+    pub fn with_endpoints(mut self, cfg: &Config) -> Self {
+        self.endpoints = cfg
+            .endpoints
+            .iter()
+            .map(|(name, ep)| {
+                let key = ep.api_key.clone().filter(|k| !k.trim().is_empty());
+                (name.clone(), (ep.base_url.clone(), key))
+            })
+            .collect();
+        self
+    }
+
+    /// Where one model id actually goes: `(base_url, api_key, upstream model id)`.
+    ///
+    /// Routing triggers ONLY when the segment before the first `/` names a configured endpoint.
+    /// Gateway model ids legitimately contain slashes (`openai/gpt-4o`, `anthropic/claude-…`), so
+    /// treating any slash as a route marker would silently hijack them; an unmatched id goes to
+    /// the default base **whole**, exactly as before.
+    ///
+    /// Only the wire request is affected. The prefixed id stays the harness-visible model
+    /// everywhere else (agent, events, reports) — that is what the user typed and what `/model`
+    /// must echo back.
+    fn route<'a>(&'a self, model: &'a str) -> (&'a str, Option<&'a str>, &'a str) {
+        if let Some((name, upstream)) = model.split_once('/')
+            && let Some((base, key)) = self.endpoints.get(name)
+            && !upstream.is_empty()
+        {
+            return (base, key.as_deref(), upstream);
+        }
+        (&self.base, non_empty(&self.key), model)
+    }
+
+    /// Same base-URL contract as the kernel (`LITELLM_BASE_URL`, default port 4000),
+    /// read through [`crate::envfile::var`] so a `.env` file counts as configuration.
+    ///
+    /// Process env still wins; the files only fill gaps. Without this, the single most common
+    /// first-run failure was a *silent* one: with the key only in `./.env`, autocode fell back
+    /// to `http://localhost:4000` and reported a transport error against a host the user never
+    /// configured (HARNESS_BEHAVIOR.md §F8). The error therefore names every place we looked —
+    /// "not set" is not actionable when there are three of them. The master key is optional at
+    /// construction time: a configured keyless named endpoint must be usable without inventing an
+    /// unrelated gateway credential. If a caller actually selects the default gateway lane, the
+    /// unauthenticated request will surface that endpoint's real response.
     pub fn from_env() -> anyhow::Result<Self> {
-        let key = std::env::var("LITELLM_MASTER_KEY")
-            .map_err(|_| anyhow::anyhow!("LITELLM_MASTER_KEY not set"))?;
-        let base =
-            std::env::var("LITELLM_BASE_URL").unwrap_or_else(|_| "http://localhost:4000".into());
+        let key = crate::envfile::var("LITELLM_MASTER_KEY").unwrap_or_default();
+        let base = crate::envfile::var("LITELLM_BASE_URL")
+            .unwrap_or_else(|| "http://localhost:4000".into());
         Ok(Self::new(base, key))
     }
 
@@ -155,8 +214,8 @@ impl Gateway {
         body
     }
 
-    fn completions_url(&self) -> String {
-        format!("{}/v1/chat/completions", self.base.trim_end_matches('/'))
+    fn completions_url(base: &str) -> String {
+        format!("{}/v1/chat/completions", base.trim_end_matches('/'))
     }
 
     /// One model call. Advertises `tools`; temperature 0 for benchmark reproducibility.
@@ -167,9 +226,10 @@ impl Gateway {
         tools: &[ToolSpec],
         max_tokens: u32,
     ) -> anyhow::Result<ChatResult> {
-        let body = self.build_body(model, messages, tools, max_tokens, false);
+        let (base, key, upstream) = self.route(model);
+        let body = self.build_body(upstream, messages, tools, max_tokens, false);
         wire_log("req", model, &body);
-        let url = self.completions_url();
+        let url = Self::completions_url(base);
         // Retry transient failures (429 / 5xx / transport) with backoff so concurrent
         // benchmark load is measured fairly, not as spurious harness failures.
         let mut last_err = String::new();
@@ -178,14 +238,15 @@ impl Gateway {
                 tokio::time::sleep(std::time::Duration::from_millis(400 * (1 << (attempt - 1))))
                     .await;
             }
-            let sent = self
-                .client
-                .post(&url)
-                .timeout(std::time::Duration::from_secs(120))
-                .bearer_auth(&self.key)
-                .json(&body)
-                .send()
-                .await;
+            let sent = authed(
+                self.client
+                    .post(&url)
+                    .timeout(std::time::Duration::from_secs(120)),
+                key,
+            )
+            .json(&body)
+            .send()
+            .await;
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) => {
@@ -224,19 +285,21 @@ impl Gateway {
     /// the model) — transport failures, 5xx and timeouts all return `Ok(())`, preserving the
     /// advisory stance: a blip must never block a switch the gateway might route fine.
     pub async fn probe_model(&self, model: &str) -> Result<(), String> {
+        let (base, key, upstream) = self.route(model);
         let body = json!({
-            "model": model,
+            "model": upstream,
             "messages": [{"role": "user", "content": "ok"}],
             "max_tokens": 1,
         });
-        let sent = self
-            .client
-            .post(self.completions_url())
-            .timeout(std::time::Duration::from_secs(20))
-            .bearer_auth(&self.key)
-            .json(&body)
-            .send()
-            .await;
+        let sent = authed(
+            self.client
+                .post(Self::completions_url(base))
+                .timeout(std::time::Duration::from_secs(20)),
+            key,
+        )
+        .json(&body)
+        .send()
+        .await;
         let Ok(resp) = sent else { return Ok(()) };
         let status = resp.status();
         if status.is_client_error() && status.as_u16() != 429 {
@@ -272,9 +335,10 @@ impl Gateway {
         mut on_delta: impl FnMut(StreamDelta),
     ) -> anyhow::Result<ChatResult> {
         use futures::StreamExt;
-        let body = self.build_body(model, messages, tools, max_tokens, true);
+        let (base, key, upstream) = self.route(model);
+        let body = self.build_body(upstream, messages, tools, max_tokens, true);
         wire_log("req", model, &body);
-        let url = self.completions_url();
+        let url = Self::completions_url(base);
         let idle = std::time::Duration::from_secs(stream_idle_secs(
             std::env::var("AUTOCODE_STREAM_IDLE_SECS").ok().as_deref(),
         ));
@@ -288,7 +352,7 @@ impl Gateway {
             // consumption (see the idle deadline below for the body).
             let sent = match tokio::time::timeout(
                 std::time::Duration::from_secs(120),
-                self.client.post(&url).bearer_auth(&self.key).json(&body).send(),
+                authed(self.client.post(&url), key).json(&body).send(),
             )
             .await
             {
@@ -308,7 +372,11 @@ impl Gateway {
             let status = resp.status();
             if !status.is_success() {
                 let raw = resp.text().await.unwrap_or_default();
-                wire_log("err", model, &json!({"status": status.as_u16(), "body": raw}));
+                wire_log(
+                    "err",
+                    model,
+                    &json!({"status": status.as_u16(), "body": raw}),
+                );
                 let msg = serde_json::from_str::<Value>(&raw)
                     .ok()
                     .and_then(|v| {
@@ -356,12 +424,30 @@ impl Gateway {
             // response (proxy drop presenting as clean EOF) — success here could hand partial
             // tool-call JSON to dispatch. Non-retryable: deltas were already emitted.
             if !state.done() && state.finish_is_empty() {
-                anyhow::bail!("gateway stream ended without terminal sentinel (truncated response)");
+                anyhow::bail!(
+                    "gateway stream ended without terminal sentinel (truncated response)"
+                );
             }
             return Ok(state.into_result());
         }
         anyhow::bail!("gateway stream failed after retries: {last_err}")
     }
+}
+
+/// Attach bearer auth only when a key is actually configured. Unconditional `bearer_auth` would
+/// hand the gateway's master key to whatever local server a named endpoint points at, and the
+/// keyless servers this exists for reject an `Authorization` header carrying a token they never
+/// issued as readily as they ignore it.
+fn authed(req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBuilder {
+    match key {
+        Some(k) => req.bearer_auth(k),
+        None => req,
+    }
+}
+
+/// `Some(s)` unless `s` is empty — an empty credential is an absent one, not a token to send.
+fn non_empty(s: &str) -> Option<&str> {
+    (!s.trim().is_empty()).then_some(s)
 }
 
 /// Resolve the planner sampling temperature: `AUTOCODE_TEMP` overrides the default (`0.0`,
@@ -557,8 +643,8 @@ impl StreamState {
                     .filter(|s| !s.is_empty());
                 let slot_id = self.tool_calls[index].id.clone();
                 let slot_has_name = !self.tool_calls[index].name.is_empty();
-                let id_collision = incoming_id
-                    .map_or(false, |id| !slot_id.is_empty() && id != slot_id.as_str());
+                let id_collision =
+                    incoming_id.is_some_and(|id| !slot_id.is_empty() && id != slot_id.as_str());
                 let name_collision = incoming_name.is_some() && slot_has_name;
                 let target = if id_collision || name_collision {
                     self.tool_calls.push(ToolCall {
@@ -578,10 +664,16 @@ impl StreamState {
                 if let Some(n) = incoming_name {
                     slot.name.push_str(n);
                 }
-                if let Some(a) = func.and_then(|f| f.get("arguments")).and_then(Value::as_str) {
+                if let Some(a) = func
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
                     if !a.is_empty() {
                         slot.arguments.push_str(a);
-                        out.push(StreamDelta::ToolCall { index: target, args: a.to_string() });
+                        out.push(StreamDelta::ToolCall {
+                            index: target,
+                            args: a.to_string(),
+                        });
                     }
                 }
             }
@@ -702,6 +794,181 @@ mod tests {
         // Out-of-range values clamp rather than passing through unchecked.
         assert_eq!(temperature_override(Some("5")), 1.0);
         assert_eq!(temperature_override(Some("-2")), 0.0);
+    }
+
+    // ---- named endpoint routing ----
+
+    /// The motivating case: a keyless local hub, alongside a keyed endpoint.
+    fn routed_gateway() -> Gateway {
+        let endpoints = [
+            (
+                "localhub".to_string(),
+                crate::config::Endpoint {
+                    base_url: "http://127.0.0.1:39876".into(),
+                    api_key: None,
+                },
+            ),
+            (
+                "keyed".to_string(),
+                crate::config::Endpoint {
+                    base_url: "https://api.example".into(),
+                    api_key: Some("sk-endpoint".into()),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let cfg = Config {
+            endpoints,
+            ..Config::default()
+        };
+        Gateway::new("http://localhost:4000", "gw-key").with_endpoints(&cfg)
+    }
+
+    #[test]
+    fn endpoint_prefix_routes_to_its_base_with_the_name_stripped() {
+        let gw = routed_gateway();
+        let (base, key, upstream) = gw.route("localhub/gguf-fara1-5-27b-iq2-m");
+        assert_eq!(base, "http://127.0.0.1:39876");
+        assert_eq!(
+            upstream, "gguf-fara1-5-27b-iq2-m",
+            "the prefix is not sent upstream"
+        );
+        // Keyless by config ⇒ no credential at all (not an empty bearer).
+        assert_eq!(key, None);
+
+        let (base, key, upstream) = gw.route("keyed/some-model");
+        assert_eq!(base, "https://api.example");
+        assert_eq!(key, Some("sk-endpoint"));
+        assert_eq!(upstream, "some-model");
+    }
+
+    #[test]
+    fn a_slash_that_names_no_endpoint_reaches_the_default_gateway_unchanged() {
+        let gw = routed_gateway();
+        // LiteLLM ids legitimately contain slashes — routing on the mere presence of one would
+        // hijack every provider-qualified id and truncate it.
+        for model in [
+            "openai/gpt-4o",
+            "anthropic/claude-sonnet-4",
+            "a/b/c",
+            "localhub/",
+        ] {
+            let (base, key, upstream) = gw.route(model);
+            assert_eq!(
+                base, "http://localhost:4000",
+                "{model} must stay on the gateway"
+            );
+            assert_eq!(key, Some("gw-key"));
+            assert_eq!(upstream, model, "{model} must be passed through whole");
+        }
+        // The unprefixed case is unchanged too.
+        assert_eq!(
+            gw.route("coding"),
+            ("http://localhost:4000", Some("gw-key"), "coding")
+        );
+    }
+
+    #[test]
+    fn an_empty_key_is_an_absent_key_on_both_lanes() {
+        // Blank credentials must not become `Authorization: Bearer ` — that is a 401 waiting
+        // to happen against servers that parse the header they were sent.
+        let endpoints = [(
+            "blank".to_string(),
+            crate::config::Endpoint {
+                base_url: "http://local".into(),
+                api_key: Some("   ".into()),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let gw = Gateway::new("http://localhost:4000", "").with_endpoints(&Config {
+            endpoints,
+            ..Config::default()
+        });
+        assert_eq!(gw.route("blank/m").1, None);
+        assert_eq!(gw.route("coding").1, None);
+    }
+
+    /// End-to-end over real sockets: the keyless endpoint gets the stripped id and NO
+    /// `Authorization` header, while a slash-carrying gateway id still goes to the default base
+    /// whole, authenticated. Mock server built from `axum` (already a dependency), as in
+    /// `tests/model_routing.rs`.
+    #[tokio::test]
+    async fn keyless_endpoint_request_omits_authorization_and_sends_the_upstream_id() {
+        use std::sync::{Arc, Mutex};
+
+        /// (authorization header, request-body model) per received request.
+        type Seen = Arc<Mutex<Vec<(Option<String>, String)>>>;
+
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            headers: axum::http::HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            let auth = headers
+                .get("authorization")
+                .map(|v| v.to_str().unwrap_or_default().to_string());
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().push((auth, model));
+            axum::Json(json!({
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }))
+        }
+
+        async fn start() -> (Seen, String) {
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let router = axum::Router::new()
+                .route("/v1/chat/completions", axum::routing::post(handler))
+                .with_state(Arc::clone(&seen));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (seen, format!("http://127.0.0.1:{port}"))
+        }
+
+        let (hub_seen, hub_url) = start().await;
+        let (gw_seen, gw_url) = start().await;
+        let endpoints = [(
+            "localhub".to_string(),
+            crate::config::Endpoint {
+                base_url: hub_url,
+                api_key: None,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let gw = Gateway::new(gw_url, "gw-key").with_endpoints(&Config {
+            endpoints,
+            ..Config::default()
+        });
+
+        let msgs = [Msg::User("hi".into())];
+        gw.chat("localhub/fara-1-5-27b", &msgs, &[], 16)
+            .await
+            .unwrap();
+        gw.chat("openai/gpt-4o", &msgs, &[], 16).await.unwrap();
+
+        assert_eq!(
+            hub_seen.lock().unwrap().as_slice(),
+            [(None, "fara-1-5-27b".to_string())],
+            "the local hub must be reached keyless, with the prefix stripped"
+        );
+        assert_eq!(
+            gw_seen.lock().unwrap().as_slice(),
+            [(
+                Some("Bearer gw-key".to_string()),
+                "openai/gpt-4o".to_string()
+            )],
+            "a provider-qualified id stays on the gateway, whole and authenticated"
+        );
     }
 
     #[test]
@@ -843,7 +1110,11 @@ mod tests {
         let mut st = StreamState::new();
         st.push(sse.as_bytes());
         let r = st.into_result();
-        assert_eq!(r.tool_calls.len(), 2, "heterogeneous same-index calls must split");
+        assert_eq!(
+            r.tool_calls.len(),
+            2,
+            "heterogeneous same-index calls must split"
+        );
         assert_eq!(r.tool_calls[0].arguments, "{\"path\":\"a.py\"}");
         assert_eq!(r.tool_calls[1].arguments, "{\"path\":\"b.py\"}");
         assert_eq!(r.tool_calls[0].name, "read_file");

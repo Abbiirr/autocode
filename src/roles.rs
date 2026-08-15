@@ -34,7 +34,7 @@ pub async fn architect_editor(
         Profile::Autocode,
         planner_model.clone(),
         workspace,
-        Gateway::from_env()?,
+        Gateway::from_env()?.with_endpoints(cfg),
         crate::new_session_cfg(&store, cfg)?,
         {
             let mut p = cfg.policy(workspace);
@@ -54,7 +54,7 @@ pub async fn architect_editor(
         Profile::Autocode,
         editor_model.clone(),
         workspace,
-        Gateway::from_env()?,
+        Gateway::from_env()?.with_endpoints(cfg),
         crate::new_session_cfg(&store, cfg)?,
         cfg.policy(workspace),
         crate::sandbox(),

@@ -1,7 +1,7 @@
 # autocode
 
 A **Claude-Code / Codex-class coding harness** *and* a **native GPUI desktop IDE**, built as the
-first extension on the [`auto`](../auto-harness) kernel — a small, domain-agnostic, event-sourced
+first extension on the [`auto`](../auto-core) kernel — a small, domain-agnostic, event-sourced
 agent kernel. autocode supplies everything code-specific (tools, an edit compiler, deterministic
 context, coding prompts, a Plan-Execute-Verify loop, skills, sessions, MCP, subagents, hooks) by
 **composing the kernel's public trait crates** — changing the kernel not one line.
@@ -128,18 +128,104 @@ _(The `qwen3.6-local` backend was offline during the matrix — all 30 of its jo
 <!-- RESULTS:END -->
 
 ```sh
-# from this directory (a standalone crate; depends on the kernel trait crates by path)
-cargo build --release
-export LITELLM_MASTER_KEY=sk-...                 # required; the AI provider is the LiteLLM gateway
+# Install the `autocode` command globally. Keep `autocode` and `auto-core` as sibling checkouts.
+cargo install --path . --locked --force
+
+# Then run it from any directory; the current directory is the default workspace.
+autocode doctor
+export LITELLM_MASTER_KEY=sk-...                 # required for the default LiteLLM gateway; named keyless endpoints omit it
 export LITELLM_BASE_URL=http://localhost:4000    # optional (default)
 
-./target/release/autocode doctor                 # sandbox capabilities + gateway key check
-./target/release/autocode run --workspace ./myrepo --model coding "fix the failing auth test"
+autocode                                         # interactive session in the current directory
+autocode run --model coding "fix the failing auth test"
+autocode run --workspace ./myrepo --model coding "fix the failing auth test"
 ```
+
+`doctor` prints the gateway base URL it resolved and which layer set it (process env, `./.env`,
+`~/.autocode/.env`, or the built-in default) — the key's presence and source, never its value.
+`--workspace` must name an existing directory: an explicit path that does not exist is an error
+(exit 2), not a silent fallback to the current directory. Omit it and the cwd is used.
+
+**Git Bash users.** MSYS2 rewrites an argument that looks like an absolute POSIX path before
+`autocode` sees it, so `autocode run "/plan …"` arrives as `C:/Program Files/Git/plan …` — which
+used to run the *write-enabled* agent for a command you typed because it is read-only. autocode now
+recognizes that specific shape and recovers the command, printing a one-line note when it does.
+Set `MSYS_NO_PATHCONV=1` (per command, or exported) to stop the rewrite at the source:
+
+```sh
+MSYS_NO_PATHCONV=1 autocode run --workspace ./myrepo "/plan add a --version flag"
+```
+
+### Interactive session
+
+Running `autocode` with no subcommand opens a terminal session — the default way to use it.
+One kernel session backs the whole sitting, so follow-up prompts continue the conversation and
+the event chain reads as a single transcript.
+
+Output is streamed as it is produced. Tool lines show the real target and the kernel's classify
+verdict (`direct` / `staged` / `denied (…)`) taken straight off the `EffectClassified` event, so
+the screen reports the decision the kernel actually made rather than a UI-side guess.
+
+| Key | Action |
+|---|---|
+| `Enter` | Send the prompt |
+| `Alt+Enter` / `Ctrl-J` | Newline (multi-line input) |
+| `Tab` | Complete the selected slash command; `Up`/`Down` select while the palette is open |
+| `Esc` | Interrupt the running turn; on an idle prompt, clear the draft |
+| `↑` / `↓` | Recall previous prompts |
+| `PgUp` / `PgDn` | Scroll the transcript |
+| `F1` | Toggle the key/command hint |
+| `Ctrl-C`, `Ctrl-D`, `/quit` | Exit |
+
+Slash commands resolve through the same dispatcher as the CLI, so skills behave identically in
+both: `/help`, `/skills`, `/config`, `/plan <task>`, `/review <target>`, `/<skill> <task>`. The
+session itself adds `/models` (list configured aliases + what the gateway serves), `/model
+<id or alias>`, `/clear`, and `/quit`. Typing `/` opens a filtered command-and-skill palette.
+A read-only skill such as `/plan`
+narrows that one turn only, and never past the sandbox your config already sets.
+
+The TUI also exposes local orchestration:
+
+- `/agent <explorer|reviewer|test-runner> <task>` starts a policy-tightened child-session worker in
+  the background and returns a stable ID immediately. `/agents` lists running/completed workers;
+  `/agents cancel <id>` stops active work. Results surface automatically and enter main history
+  exactly once. Attaching to a worker's live transcript and thread switching are not yet exposed.
+- `/wake <10s|5m|2h> <prompt>` schedules one idle-time turn; `/loop <duration> <prompt>` repeats
+  without catch-up bursts while this TUI remains open. `/tasks` lists jobs and
+  `/tasks cancel <id>` stops one. These jobs are session-scoped and do not survive exit.
+- Every TUI registers an append-only mailbox under `.auto/stations`. `/station [name]`,
+  `/stations`, `/send <station> <message>`, and `/inbox` provide inspectable cross-process
+  messaging; incoming messages appear automatically while the receiver is idle.
+- `/computer` exposes emergency-stop and resume controls for the local Windows computer-use MCP
+  provider. The stable provider surface is observation-only: allowlisted app discovery,
+  structured UI Automation inspection, and bounded window screenshots. UI mutation is disabled
+  until approval moves out of model-writable workspace state and into a guarded broker. See
+  [docs/COMPUTER-USE.md](docs/COMPUTER-USE.md) for guardrails and browser limitations.
+
+**Local endpoints.** A model server that is not behind the gateway — llama.cpp, LM Studio, vLLM,
+any plain OpenAI-compatible `/v1/chat/completions` — is reached by naming it in config:
+
+```toml
+[endpoints.localhub]
+base_url = "http://127.0.0.1:39876"
+# api_key optional; absent or empty means the request carries NO Authorization header, which is
+# what local servers expect — the gateway's key is never handed to a third-party process.
+```
+
+A model id of the form `<endpoint>/<model>` then routes there: `/model
+localhub/qwen3-30b-a3b` sends chat, streaming and the routability probe to that base URL with the
+`localhub/` prefix stripped off the wire. Only the prefix before the first `/` is consulted, and
+only when it names a configured endpoint, so gateway ids that legitimately contain a slash
+(`openai/gpt-4o`) are still passed through whole. `/models` lists each endpoint's own catalog under
+its prefix, or one line saying why it could not be reached.
+
+With stdout or stdin redirected there is no terminal to drive, so `autocode` prints usage
+instead — pipelines and scripts are unaffected.
 
 | Command | What it does |
 |---|---|
-| `autocode run --workspace DIR [--model M] [--profile autocode\|bash\|files] [--mode architect] "task"` | Run a coding task. `--mode architect` = reasoning model plans, cheaper model executes. |
+| `autocode` | **Interactive session** (streaming, interrupt, multi-turn) in the current directory. |
+| `autocode run --workspace DIR [--model M] [--profile autocode\|bash\|files] [--mode architect] "task"` | Run a single coding task headlessly. `--mode architect` = reasoning model plans, cheaper model executes. |
 | `autocode bench --models a,b --profiles autocode,bash,files [--limit N]` | Run the benchmark matrix; print the metrics table. |
 | `autocode serve --workspace DIR [--port N]` | Run the **IDE bridge** (WebSocket JSON-RPC + static IDE). See `IDE/PROTOCOL.md`. |
 | `autocode mcp-serve --workspace DIR` | Expose the tool surface over MCP (JSON-RPC/stdio) with identical banding + trace. |

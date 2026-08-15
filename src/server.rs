@@ -83,8 +83,7 @@ pub async fn serve(
     let app = Router::new()
         .route("/ws", any(ws_upgrade))
         .fallback_service(
-            tower_http::services::ServeDir::new(&ide_dist)
-                .append_index_html_on_directories(true),
+            tower_http::services::ServeDir::new(&ide_dist).append_index_html_on_directories(true),
         )
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
@@ -130,7 +129,10 @@ async fn ws_upgrade(
             .map(|o| is_local_origin(o, st.port))
             .unwrap_or(false);
         if !ok {
-            return (axum::http::StatusCode::FORBIDDEN, "cross-origin WebSocket refused")
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                "cross-origin WebSocket refused",
+            )
                 .into_response();
         }
     }
@@ -344,7 +346,11 @@ async fn dispatch(
             respond(tx, id, json!({ "symbols": syms }));
         }
         "ide.diagnostics" => match ws_path(&st.workspace, &p) {
-            Ok(path) => respond(tx, id, json!({ "diagnostics": diagnostics(&st.workspace, &path) })),
+            Ok(path) => respond(
+                tx,
+                id,
+                json!({ "diagnostics": diagnostics(&st.workspace, &path) }),
+            ),
             Err(e) => respond_err(tx, id, ERR_PATH, e),
         },
         "git.status" => respond(tx, id, git_status(&st.workspace)),
@@ -482,26 +488,42 @@ async fn agent_dispatch(
     match method {
         "agent.status" => {
             let (configured, connected) = agent.status().await;
-            respond(tx, id, json!({ "configured": configured, "connected": connected }));
+            respond(
+                tx,
+                id,
+                json!({ "configured": configured, "connected": connected }),
+            );
         }
         "agent.profiles" => {
-            proxy(agent, tx, id, json!({ "kind": "profiles" }), |v| {
-                json!({ "profiles": v.get("profiles").cloned().unwrap_or(json!([])) })
-            })
+            proxy(
+                agent,
+                tx,
+                id,
+                json!({ "kind": "profiles" }),
+                |v| json!({ "profiles": v.get("profiles").cloned().unwrap_or(json!([])) }),
+            )
             .await
         }
         "agent.health" => {
             // Agent health + version advisories: proxy the upstream `profiles.health` query verbatim.
             // A read-only QUERY op (like `profiles`), not a receipt-bearing command.
-            proxy(agent, tx, id, json!({ "kind": "profiles.health" }), |v| {
-                json!({ "profiles": v.get("profiles").cloned().unwrap_or(json!([])) })
-            })
+            proxy(
+                agent,
+                tx,
+                id,
+                json!({ "kind": "profiles.health" }),
+                |v| json!({ "profiles": v.get("profiles").cloned().unwrap_or(json!([])) }),
+            )
             .await
         }
         "agent.list" => {
-            proxy(agent, tx, id, json!({ "kind": "list" }), |v| {
-                json!({ "sessions": v.get("sessions").cloned().unwrap_or(json!([])) })
-            })
+            proxy(
+                agent,
+                tx,
+                id,
+                json!({ "kind": "list" }),
+                |v| json!({ "sessions": v.get("sessions").cloned().unwrap_or(json!([])) }),
+            )
             .await
         }
         "agent.diff" => {
@@ -523,9 +545,13 @@ async fn agent_dispatch(
         "agent.checkpoints" => {
             // Checkpoint list for a worktree session; a read-only QUERY op upstream, like `agent.diff`.
             let frame = json!({ "kind": "session.checkpoints", "session_id": sid(&p) });
-            proxy(agent, tx, id, frame, |v| {
-                json!({ "checkpoints": v.get("checkpoints").cloned().unwrap_or(json!([])) })
-            })
+            proxy(
+                agent,
+                tx,
+                id,
+                frame,
+                |v| json!({ "checkpoints": v.get("checkpoints").cloned().unwrap_or(json!([])) }),
+            )
             .await
         }
         "agent.checkpoint_diff" => {
@@ -597,7 +623,8 @@ async fn agent_dispatch(
             let Some(model) = p.get("model").and_then(Value::as_str) else {
                 return respond_err(tx, id, ERR_UNKNOWN, "agent.model.change needs model");
             };
-            let frame = json!({ "kind": "session.model.change", "session_id": sid(&p), "model": model });
+            let frame =
+                json!({ "kind": "session.model.change", "session_id": sid(&p), "model": model });
             match agent.request(frame).await {
                 Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                     respond(
@@ -626,9 +653,13 @@ async fn agent_dispatch(
         }
         "agent.create" => {
             let params = create_params(&p, workspace);
-            proxy(agent, tx, id, json!({ "kind": "create", "params": params }), |v| {
-                json!({ "session": v.get("session").cloned().unwrap_or(Value::Null) })
-            })
+            proxy(
+                agent,
+                tx,
+                id,
+                json!({ "kind": "create", "params": params }),
+                |v| json!({ "session": v.get("session").cloned().unwrap_or(Value::Null) }),
+            )
             .await
         }
         "agent.attach" => {
@@ -647,8 +678,11 @@ async fn agent_dispatch(
         "agent.input" => {
             let text = p.get("text").and_then(Value::as_str).unwrap_or("");
             let submit = p.get("submit").and_then(Value::as_str).unwrap_or("enter");
-            let frame =
-                command_frame("session.input.text", &sid(&p), json!({ "text": text, "submit": submit }));
+            let frame = command_frame(
+                "session.input.text",
+                &sid(&p),
+                json!({ "text": text, "submit": submit }),
+            );
             proxy(agent, tx, id, frame, |_| json!({ "accepted": true })).await
         }
         "agent.keys" => {
@@ -674,10 +708,18 @@ async fn agent_dispatch(
             proxy(agent, tx, id, frame, |_| json!({ "accepted": true })).await
         }
         "agent.resize" => {
-            let dims = match (p.get("cols").and_then(Value::as_u64), p.get("rows").and_then(Value::as_u64)) {
+            let dims = match (
+                p.get("cols").and_then(Value::as_u64),
+                p.get("rows").and_then(Value::as_u64),
+            ) {
                 (Some(c), Some(r)) if (1..=1000).contains(&c) && (1..=1000).contains(&r) => (c, r),
                 _ => {
-                    return respond_err(tx, id, ERR_UNKNOWN, "cols/rows must be integers in 1..=1000");
+                    return respond_err(
+                        tx,
+                        id,
+                        ERR_UNKNOWN,
+                        "cols/rows must be integers in 1..=1000",
+                    );
                 }
             };
             let frame = command_frame(
@@ -692,7 +734,12 @@ async fn agent_dispatch(
 }
 
 /// Spawn an agent run; stream its session events as `on_event`, finish with `on_run_state`.
-async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Option<Value>, p: Value) {
+async fn chat(
+    st: &Arc<ServerState>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: Option<Value>,
+    p: Value,
+) {
     let Some(task) = p.get("text").and_then(Value::as_str).map(String::from) else {
         return respond_err(tx, id, ERR_UNKNOWN, "chat needs text");
     };
@@ -714,7 +761,10 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
             let choice = decide_model(
                 &cfg,
                 req,
-                fetched.as_ref().map(|v| v.as_slice()).map_err(|e| e.as_str()),
+                fetched
+                    .as_ref()
+                    .map(|v| v.as_slice())
+                    .map_err(|e| e.as_str()),
             );
             if let Some(w) = &choice.warning {
                 eprintln!("[serve] model validation: {w}");
@@ -732,7 +782,7 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
             // poisons every later turn with no recovery path. The probe only refuses on a
             // definitive gateway 4xx; blips and timeouts still pass (advisory stance).
             if choice.unenumerated {
-                if let Ok(gw) = Gateway::from_env() {
+                if let Ok(gw) = Gateway::from_env().map(|g| g.with_endpoints(&cfg)) {
                     if let Err(msg) = gw.probe_model(&choice.model).await {
                         return respond_err(
                             tx,
@@ -767,7 +817,7 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
         .unwrap_or(cfg.rounds);
 
     let gateway = match Gateway::from_env() {
-        Ok(g) => g,
+        Ok(g) => g.with_endpoints(&cfg),
         Err(e) => return respond_err(tx, id, ERR_UNKNOWN, &e.to_string()),
     };
     let store = match crate::open_store(&st.workspace) {
@@ -882,13 +932,15 @@ async fn chat(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Opt
         // an honest error state and still removes the run entry — otherwise the IDE shows
         // "running" forever and the handle leaks.
         use futures::FutureExt;
-        let report = match std::panic::AssertUnwindSafe(agent.run(&task)).catch_unwind().await {
+        let report = match std::panic::AssertUnwindSafe(agent.run(&task))
+            .catch_unwind()
+            .await
+        {
             Ok(r) => r,
-            Err(_) => {
-                let mut r = crate::agent::RunReport::default();
-                r.error = Some("internal error: agent run panicked".into());
-                r
-            }
+            Err(_) => crate::agent::RunReport {
+                error: Some("internal error: agent run panicked".into()),
+                ..Default::default()
+            },
         };
         notify(
             &rtx,
@@ -986,7 +1038,11 @@ pub fn decide_model(
 ) -> ModelChoice {
     match available {
         Ok(list) if !list.is_empty() => match resolve_valid_model(cfg, requested, list) {
-            Ok(model) => ModelChoice { model, warning: None, unenumerated: false },
+            Ok(model) => ModelChoice {
+                model,
+                warning: None,
+                unenumerated: false,
+            },
             Err(msg) => ModelChoice {
                 model: cfg.resolve(requested),
                 warning: Some(format!(
@@ -1018,7 +1074,11 @@ pub fn decide_model(
 /// the gateway actually offers it. Returns the concrete model to route to, or a human-readable
 /// error when neither the resolved id nor the raw request is on offer. Callers go through
 /// [`decide_model`], which treats that error as advisory rather than fatal.
-fn resolve_valid_model(cfg: &Config, requested: &str, available: &[String]) -> Result<String, String> {
+fn resolve_valid_model(
+    cfg: &Config,
+    requested: &str,
+    available: &[String],
+) -> Result<String, String> {
     let resolved = cfg.resolve(requested);
     if available.iter().any(|m| m == &resolved) {
         Ok(resolved)
@@ -1069,7 +1129,10 @@ async fn session_model_set(
     let choice = decide_model(
         &cfg,
         &requested,
-        fetched.as_ref().map(|v| v.as_slice()).map_err(|e| e.as_str()),
+        fetched
+            .as_ref()
+            .map(|v| v.as_slice())
+            .map_err(|e| e.as_str()),
     );
     if let Some(w) = &choice.warning {
         eprintln!("[serve] model validation: {w}");
@@ -1083,7 +1146,7 @@ async fn session_model_set(
     // Same probe as `chat`'s explicit-model path: a typo'd id must not become session-sticky.
     // Only a definitive gateway 4xx refuses; blips/timeouts pass (advisory stance).
     if choice.unenumerated {
-        if let Ok(gw) = Gateway::from_env() {
+        if let Ok(gw) = Gateway::from_env().map(|g| g.with_endpoints(&cfg)) {
             if let Err(msg) = gw.probe_model(&choice.model).await {
                 return respond_err(
                     tx,
@@ -1096,7 +1159,11 @@ async fn session_model_set(
     }
     let resolved = choice.model;
     *st.model_override.lock().await = Some(resolved.clone());
-    respond(tx, id, json!({ "model": resolved, "requested": requested, "unvalidated": choice.warning }));
+    respond(
+        tx,
+        id,
+        json!({ "model": resolved, "requested": requested, "unvalidated": choice.warning }),
+    );
 }
 
 /// Fixed instruction for `title.generate`. The cheap model produces a short label only.
@@ -1127,7 +1194,11 @@ async fn title_generate(
         Ok(g) => g,
         Err(e) => return respond_err(tx, id, ERR_UNKNOWN, &e.to_string()),
     };
-    let messages = [Msg::System(TITLE_SYSTEM.into()), Msg::User(capped.to_string())];
+    let gateway = gateway.with_endpoints(&cfg);
+    let messages = [
+        Msg::System(TITLE_SYSTEM.into()),
+        Msg::User(capped.to_string()),
+    ];
     // Spawn the gateway call (mirrors `chat`): awaiting it inline would stall the connection's
     // dispatch loop — every queued RPC on the socket, including approval.resolve — for the
     // duration of a model call.
@@ -1169,13 +1240,18 @@ async fn commitmsg_generate(
         Ok(g) => g,
         Err(e) => return respond_err(tx, id, ERR_UNKNOWN, &e.to_string()),
     };
+    let gateway = gateway.with_endpoints(&cfg);
     let messages = [Msg::System(COMMITMSG_SYSTEM.into()), Msg::User(capped)];
     // Spawn the gateway call (mirrors `title.generate`): awaiting it inline would stall the
     // connection's dispatch loop for the duration of a model call.
     let tx = tx.clone();
     tokio::spawn(async move {
         match gateway.chat(&model, &messages, &[], 256).await {
-            Ok(r) => respond(&tx, id, json!({ "message": sanitize_commit_message(&r.text) })),
+            Ok(r) => respond(
+                &tx,
+                id,
+                json!({ "message": sanitize_commit_message(&r.text) }),
+            ),
             Err(e) => respond_err(&tx, id, ERR_UNKNOWN, &e.to_string()),
         }
     });
@@ -1202,7 +1278,11 @@ struct ModelMeta {
 /// `model.catalog {}` → `{ models: [ { id, context_window?, input_price?, output_price?, source } ] }`.
 /// Spawned (mirrors `title.generate`): the gateway probe is a network call that must not stall the
 /// connection's dispatch loop. Result memoized ~10 min on `ServerState.catalog`.
-async fn model_catalog(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>, id: Option<Value>) {
+async fn model_catalog(
+    st: &Arc<ServerState>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: Option<Value>,
+) {
     {
         let guard = st.catalog.lock().await;
         if let Some((at, v)) = &*guard {
@@ -1228,7 +1308,10 @@ async fn model_catalog(st: &Arc<ServerState>, tx: &mpsc::UnboundedSender<String>
 /// table (source `"static"`), else omitted. Never fabricates a field.
 async fn build_catalog() -> Value {
     let static_table = parse_static_table(STATIC_CATALOG_JSON);
-    let (base, key) = match (std::env::var("LITELLM_BASE_URL"), std::env::var("LITELLM_MASTER_KEY")) {
+    let (base, key) = match (
+        std::env::var("LITELLM_BASE_URL"),
+        std::env::var("LITELLM_MASTER_KEY"),
+    ) {
         (_, Err(_)) => {
             // No gateway configured: return the bundled table's own entries, honestly marked
             // `static`, so the IDE still has context windows for well-known ids offline.
@@ -1257,7 +1340,10 @@ async fn build_catalog() -> Value {
     } else {
         static_table.iter().map(|(m, _)| m.clone()).collect()
     };
-    let models: Vec<Value> = ids.iter().map(|id| catalog_entry(id, gw_meta.get(id), &static_table)).collect();
+    let models: Vec<Value> = ids
+        .iter()
+        .map(|id| catalog_entry(id, gw_meta.get(id), &static_table))
+        .collect();
     json!({ "models": models })
 }
 
@@ -1267,7 +1353,11 @@ fn catalog_entry(id: &str, gw: Option<&ModelMeta>, static_table: &[(String, u64)
     let mut obj = serde_json::Map::new();
     obj.insert("id".into(), json!(id));
     match gw {
-        Some(m) if m.context_window.is_some() || m.input_price.is_some() || m.output_price.is_some() => {
+        Some(m)
+            if m.context_window.is_some()
+                || m.input_price.is_some()
+                || m.output_price.is_some() =>
+        {
             if let Some(cw) = m.context_window {
                 obj.insert("context_window".into(), json!(cw));
             }
@@ -1310,12 +1400,19 @@ fn parse_static_table(raw: &str) -> Vec<(String, u64)> {
 /// id (the caller omits `context_window` rather than defaulting a placeholder).
 fn static_lookup(table: &[(String, u64)], id: &str) -> Option<u64> {
     let lid = id.to_ascii_lowercase();
-    table.iter().find(|(pat, _)| lid.contains(&pat.to_ascii_lowercase())).map(|(_, cw)| *cw)
+    table
+        .iter()
+        .find(|(pat, _)| lid.contains(&pat.to_ascii_lowercase()))
+        .map(|(_, cw)| *cw)
 }
 
 /// Probe a LiteLLM-style `/model/info` endpoint → `id → ModelMeta`. Defensive: any failure (no such
 /// endpoint, timeout, unexpected shape) yields an empty map, and the caller falls back to static.
-async fn probe_model_info(client: &reqwest::Client, base: &str, key: &str) -> HashMap<String, ModelMeta> {
+async fn probe_model_info(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+) -> HashMap<String, ModelMeta> {
     let url = format!("{}/model/info", base.trim_end_matches('/'));
     let resp = match client.get(&url).bearer_auth(key).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -1326,9 +1423,15 @@ async fn probe_model_info(client: &reqwest::Client, base: &str, key: &str) -> Ha
         Err(_) => return HashMap::new(),
     };
     let mut out = HashMap::new();
-    let rows = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+    let rows = v
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     for row in &rows {
-        let Some(name) = row.get("model_name").and_then(Value::as_str) else { continue };
+        let Some(name) = row.get("model_name").and_then(Value::as_str) else {
+            continue;
+        };
         let info = row.get("model_info").cloned().unwrap_or(Value::Null);
         let num = |k: &str| info.get(k).and_then(Value::as_u64);
         let flt = |k: &str| info.get(k).and_then(Value::as_f64);
@@ -1357,7 +1460,11 @@ async fn probe_model_ids(client: &reqwest::Client, base: &str, key: &str) -> Vec
     let mut ids: Vec<String> = v
         .get("data")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     ids.sort();
     ids
@@ -1379,7 +1486,11 @@ fn cap_bytes(s: &str, max: usize) -> &str {
 /// trailing punctuation flourishes stripped, single line, trimmed, capped at 60 chars. Pure —
 /// unit-tested offline.
 fn sanitize_title(raw: &str) -> String {
-    let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let line = line
         .trim_matches(|c| c == '"' || c == '\'' || c == '`')
         .trim()
@@ -1394,9 +1505,17 @@ fn sanitize_title(raw: &str) -> String {
 fn sanitize_commit_message(raw: &str) -> String {
     let mut lines: Vec<&str> = raw.lines().collect();
     // Strip a wrapping code fence (```lang … ```) if the reply is fenced.
-    if lines.first().map(|l| l.trim_start().starts_with("```")).unwrap_or(false) {
+    if lines
+        .first()
+        .map(|l| l.trim_start().starts_with("```"))
+        .unwrap_or(false)
+    {
         lines.remove(0);
-        if lines.last().map(|l| l.trim().starts_with("```")).unwrap_or(false) {
+        if lines
+            .last()
+            .map(|l| l.trim().starts_with("```"))
+            .unwrap_or(false)
+        {
             lines.pop();
         }
     }
@@ -1404,7 +1523,8 @@ fn sanitize_commit_message(raw: &str) -> String {
     let body = body.trim();
     // Strip a single pair of matching wrapping quotes/backticks around the whole message.
     let body = body
-        .strip_prefix('"').and_then(|b| b.strip_suffix('"'))
+        .strip_prefix('"')
+        .and_then(|b| b.strip_suffix('"'))
         .or_else(|| body.strip_prefix('\'').and_then(|b| b.strip_suffix('\'')))
         .or_else(|| body.strip_prefix('`').and_then(|b| b.strip_suffix('`')))
         .unwrap_or(body)
@@ -1545,7 +1665,10 @@ fn parse_porcelain(out: &str) -> Vec<(String, String)> {
             let status = if xy == "??" {
                 "??".to_string()
             } else {
-                xy.chars().find(|c| !c.is_whitespace()).unwrap_or('?').to_string()
+                xy.chars()
+                    .find(|c| !c.is_whitespace())
+                    .unwrap_or('?')
+                    .to_string()
             };
             Some((path, status))
         })
@@ -1606,14 +1729,20 @@ const DIFF_CAP: usize = 512 * 1024;
 fn valid_diff_range(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
 }
 
 /// Read-only `git diff`, optionally scoped to one already-validated path. With `ignore_ws` the
 /// argv gains `-w` (whitespace-only changes vanish); with `range` (already validated) the diff is
 /// of that committed revision range instead of working-tree-vs-HEAD. Output is capped at
 /// [`DIFF_CAP`]; `None` from git (e.g. a nonexistent ref) yields an empty diff.
-fn git_diff(workspace: &Path, path: Option<&str>, ignore_ws: bool, range: Option<&str>) -> (String, bool) {
+fn git_diff(
+    workspace: &Path,
+    path: Option<&str>,
+    ignore_ws: bool,
+    range: Option<&str>,
+) -> (String, bool) {
     let mut args: Vec<&str> = vec!["diff"];
     if ignore_ws {
         args.push("-w");
@@ -1673,7 +1802,11 @@ fn audit_repo_op(workspace: &Path, entry: Value) {
             o.insert(k.clone(), v.clone());
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("repo-ops.jsonl")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("repo-ops.jsonl"))
+    {
         let _ = writeln!(f, "{rec}");
     }
 }
@@ -1692,7 +1825,11 @@ fn git_run(workspace: &Path, args: &[&str]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(if err.trim().is_empty() { "git command failed".into() } else { err.trim().to_string() })
+        Err(if err.trim().is_empty() {
+            "git command failed".into()
+        } else {
+            err.trim().to_string()
+        })
     }
 }
 
@@ -1723,7 +1860,11 @@ fn commit_identity_args(workspace: &Path) -> Vec<String> {
 /// `git.commit {message, paths?}` → `{sha}`. Stages the named `paths` (or all working-tree changes
 /// when omitted) and commits with `message` in the workspace. Human-only surface; audited.
 fn git_commit(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<Value>, p: Value) {
-    let message = p.get("message").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let message = p
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     if message.is_empty() {
         return respond_err(tx, id, ERR_UNKNOWN, "commit message must be non-empty");
     }
@@ -1735,7 +1876,11 @@ fn git_commit(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<V
     let paths: Vec<String> = p
         .get("paths")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     if paths.iter().any(|f| f.starts_with(':')) {
         return respond_err(tx, id, ERR_PATH, "paths must be literal workspace paths");
@@ -1763,7 +1908,9 @@ fn git_commit(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<V
     if let Err(e) = git_run(workspace, &args) {
         return respond_err(tx, id, ERR_UNKNOWN, &e);
     }
-    let sha = git_output(workspace, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    let sha = git_output(workspace, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
     audit_repo_op(workspace, json!({ "op": "commit", "sha": sha }));
     respond(tx, id, json!({ "sha": sha }));
 }
@@ -1771,7 +1918,10 @@ fn git_commit(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<V
 /// The `gh` binary name, overridable via `AUTOCODE_GH_BIN` (tests point it at a nonexistent binary
 /// to exercise the gh-absent branch without touching the network).
 fn gh_bin() -> String {
-    std::env::var("AUTOCODE_GH_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "gh".into())
+    std::env::var("AUTOCODE_GH_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "gh".into())
 }
 
 /// True iff `<gh_bin> --version` runs successfully (presence detection, no network).
@@ -1807,20 +1957,40 @@ fn pr_preflight(workspace: &Path, title: &str, gh_bin: &str) -> Result<(), (i64,
 /// `git.pr_create {title, body, branch?}` → `{url, number}` or, when `gh` is absent, the structured
 /// `-32095` disabled state. Human-only surface; audited. Spawned (mirrors `title.generate`) because
 /// `gh pr create` is a network call that must not stall the dispatch loop.
-fn git_pr_create(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<Value>, p: Value) {
-    let title = p.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+fn git_pr_create(
+    workspace: &Path,
+    tx: &mpsc::UnboundedSender<String>,
+    id: Option<Value>,
+    p: Value,
+) {
+    let title = p
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     let bin = gh_bin();
     if let Err((code, msg)) = pr_preflight(workspace, &title, &bin) {
         return respond_err(tx, id, code, msg);
     }
-    let body = p.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+    let body = p
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let branch = p.get("branch").and_then(Value::as_str).map(String::from);
     let workspace = workspace.to_path_buf();
     let tx = tx.clone();
     tokio::spawn(async move {
         let out = tokio::task::spawn_blocking(move || {
-            let mut args: Vec<String> =
-                vec!["pr".into(), "create".into(), "--title".into(), title, "--body".into(), body];
+            let mut args: Vec<String> = vec![
+                "pr".into(),
+                "create".into(),
+                "--title".into(),
+                title,
+                "--body".into(),
+                body,
+            ];
             if let Some(b) = &branch {
                 args.push("--head".into());
                 args.push(b.clone());
@@ -1841,14 +2011,31 @@ fn git_pr_create(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Optio
         };
         match res {
             Ok(o) if o.status.success() => {
-                let url = String::from_utf8_lossy(&o.stdout).trim().lines().last().unwrap_or("").to_string();
+                let url = String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+                    .to_string();
                 let number = url.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
-                audit_repo_op(&workspace, json!({ "op": "pr_create", "url": url, "pr_number": number }));
+                audit_repo_op(
+                    &workspace,
+                    json!({ "op": "pr_create", "url": url, "pr_number": number }),
+                );
                 respond(&tx, id, json!({ "url": url, "number": number }));
             }
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr);
-                respond_err(&tx, id, ERR_UNKNOWN, if err.trim().is_empty() { "gh pr create failed" } else { err.trim() });
+                respond_err(
+                    &tx,
+                    id,
+                    ERR_UNKNOWN,
+                    if err.trim().is_empty() {
+                        "gh pr create failed"
+                    } else {
+                        err.trim()
+                    },
+                );
             }
             Err(e) => respond_err(&tx, id, ERR_UNKNOWN, &format!("gh unavailable: {e}")),
         }
@@ -1876,7 +2063,10 @@ fn git_pr_create(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Optio
 /// gh doesn't provide it (0 = omit, don't fake).
 fn pr_status_from_gh(success: bool, stdout: &str, stderr: &str) -> Result<Value, String> {
     if !success {
-        if stderr.to_ascii_lowercase().contains("no pull requests found") {
+        if stderr
+            .to_ascii_lowercase()
+            .contains("no pull requests found")
+        {
             return Ok(json!({ "state": "none" }));
         }
         return Err(if stderr.trim().is_empty() {
@@ -1885,20 +2075,36 @@ fn pr_status_from_gh(success: bool, stdout: &str, stderr: &str) -> Result<Value,
             stderr.trim().to_string()
         });
     }
-    let v: Value = serde_json::from_str(stdout).map_err(|e| format!("gh pr view: bad json: {e}"))?;
+    let v: Value =
+        serde_json::from_str(stdout).map_err(|e| format!("gh pr view: bad json: {e}"))?;
     let mut out = serde_json::Map::new();
-    let state = v.get("state").and_then(Value::as_str).map(|s| s.to_ascii_lowercase());
+    let state = v
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
     out.insert("state".into(), json!(state.as_deref().unwrap_or("none")));
     if let Some(n) = v.get("number").and_then(Value::as_u64) {
         out.insert("number".into(), json!(n));
     }
-    if let Some(u) = v.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(u) = v
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         out.insert("url".into(), json!(u));
     }
-    if let Some(t) = v.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(t) = v
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         out.insert("title".into(), json!(t));
     }
-    if let Some(d) = v.get("reviewDecision").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(d) = v
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         out.insert("review_decision".into(), json!(d.to_ascii_lowercase()));
     }
     if let Some(c) = v.get("comments").and_then(Value::as_array) {
@@ -1921,7 +2127,11 @@ fn parse_pr_comments(review_json: &str, issue_json: &str) -> Value {
             if let Some(cid) = c.get("id").and_then(Value::as_i64) {
                 m.insert("id".into(), json!(cid));
             }
-            if let Some(a) = c.get("user").and_then(|u| u.get("login")).and_then(Value::as_str) {
+            if let Some(a) = c
+                .get("user")
+                .and_then(|u| u.get("login"))
+                .and_then(Value::as_str)
+            {
                 m.insert("author".into(), json!(a));
             }
             if let Some(b) = c.get("body").and_then(Value::as_str) {
@@ -1970,8 +2180,12 @@ fn pr_status(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<Va
     if !gh_available(&bin) {
         return respond_err(tx, id, ERR_GH_ABSENT, "gh CLI not installed");
     }
-    let branch =
-        p.get("branch").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let branch = p
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let workspace = workspace.to_path_buf();
     let tx = tx.clone();
     tokio::spawn(async move {
@@ -2026,7 +2240,9 @@ fn pr_comments(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<
                     .stdin(std::process::Stdio::null())
                     .output()
                     .ok()?;
-                out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
             };
             let review = get(format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments"));
             let issue = get(format!("repos/{{owner}}/{{repo}}/issues/{number}/comments"));
@@ -2036,12 +2252,20 @@ fn pr_comments(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<
         match res {
             Ok((review, issue)) => {
                 if review.is_none() && issue.is_none() {
-                    return respond_err(&tx, id, ERR_UNKNOWN, "gh api: could not fetch PR comments");
+                    return respond_err(
+                        &tx,
+                        id,
+                        ERR_UNKNOWN,
+                        "gh api: could not fetch PR comments",
+                    );
                 }
                 respond(
                     &tx,
                     id,
-                    parse_pr_comments(review.as_deref().unwrap_or("[]"), issue.as_deref().unwrap_or("[]")),
+                    parse_pr_comments(
+                        review.as_deref().unwrap_or("[]"),
+                        issue.as_deref().unwrap_or("[]"),
+                    ),
                 );
             }
             Err(e) => respond_err(&tx, id, ERR_UNKNOWN, &format!("gh spawn failed: {e}")),
@@ -2052,16 +2276,28 @@ fn pr_comments(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<
 /// `pr.comment_reply {number, comment_id?, body}` → `{url}`. Human-only write (audited `pr_reply`).
 /// `comment_id` present ⇒ reply to that review comment; else post an issue comment. `gh` absent →
 /// `-32095`. Spawned (network).
-fn pr_comment_reply(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<Value>, p: Value) {
+fn pr_comment_reply(
+    workspace: &Path,
+    tx: &mpsc::UnboundedSender<String>,
+    id: Option<Value>,
+    p: Value,
+) {
     let Some(number) = p.get("number").and_then(Value::as_u64).filter(|n| *n > 0) else {
         return respond_err(tx, id, ERR_UNKNOWN, "number must be a positive integer");
     };
-    let body = p.get("body").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let body = p
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     if body.is_empty() {
         return respond_err(tx, id, ERR_UNKNOWN, "reply body must be non-empty");
     }
     let body = body.to_string();
-    let comment_id = p.get("comment_id").and_then(Value::as_u64).filter(|n| *n > 0);
+    let comment_id = p
+        .get("comment_id")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0);
     let bin = gh_bin();
     if !gh_available(&bin) {
         return respond_err(tx, id, ERR_GH_ABSENT, "gh CLI not installed");
@@ -2071,12 +2307,21 @@ fn pr_comment_reply(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Op
     tokio::spawn(async move {
         let out = tokio::task::spawn_blocking(move || {
             let endpoint = match comment_id {
-                Some(cid) => format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments/{cid}/replies"),
+                Some(cid) => {
+                    format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments/{cid}/replies")
+                }
                 None => format!("repos/{{owner}}/{{repo}}/issues/{number}/comments"),
             };
             let res = std::process::Command::new(&bin)
                 .current_dir(&workspace)
-                .args(["api", "--method", "POST", &endpoint, "-f", &format!("body={body}")])
+                .args([
+                    "api",
+                    "--method",
+                    "POST",
+                    &endpoint,
+                    "-f",
+                    &format!("body={body}"),
+                ])
                 .stdin(std::process::Stdio::null())
                 .output();
             (workspace, res)
@@ -2089,12 +2334,24 @@ fn pr_comment_reply(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Op
         match res {
             Ok(o) if o.status.success() => {
                 let url = extract_html_url(&String::from_utf8_lossy(&o.stdout)).unwrap_or_default();
-                audit_repo_op(&workspace, json!({ "op": "pr_reply", "url": url, "pr_number": number }));
+                audit_repo_op(
+                    &workspace,
+                    json!({ "op": "pr_reply", "url": url, "pr_number": number }),
+                );
                 respond(&tx, id, json!({ "url": url }));
             }
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr);
-                respond_err(&tx, id, ERR_UNKNOWN, if err.trim().is_empty() { "gh api reply failed" } else { err.trim() });
+                respond_err(
+                    &tx,
+                    id,
+                    ERR_UNKNOWN,
+                    if err.trim().is_empty() {
+                        "gh api reply failed"
+                    } else {
+                        err.trim()
+                    },
+                );
             }
             Err(e) => respond_err(&tx, id, ERR_UNKNOWN, &format!("gh unavailable: {e}")),
         }
@@ -2125,15 +2382,25 @@ fn staged_review(session: &auto_session::Session, call_id: Ulid) -> Option<Stage
     let mut found: Option<(String, Vec<String>)> = None;
     for env in &events {
         match &env.kind {
-            Event::EffectClassified { call_id: cid, request, band }
-                if *cid == call_id && matches!(band, Band::StagedForReview { .. }) =>
-            {
-                let program = request.params.get("program").and_then(Value::as_str)?.to_string();
+            Event::EffectClassified {
+                call_id: cid,
+                request,
+                band,
+            } if *cid == call_id && matches!(band, Band::StagedForReview { .. }) => {
+                let program = request
+                    .params
+                    .get("program")
+                    .and_then(Value::as_str)?
+                    .to_string();
                 let args = request
                     .params
                     .get("args")
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 found = Some((program, args));
             }
@@ -2144,7 +2411,11 @@ fn staged_review(session: &auto_session::Session, call_id: Ulid) -> Option<Stage
             // to ReviewProposed would make this independent; not worth a kernel change for v0.
             Event::ReviewProposed { review_id, .. } if found.is_some() => {
                 let (program, args) = found?;
-                return Some(StagedReview { review_id: *review_id, program, args });
+                return Some(StagedReview {
+                    review_id: *review_id,
+                    program,
+                    args,
+                });
             }
             _ => {}
         }
@@ -2181,7 +2452,12 @@ const ATTACHMENT_ALLOWED_EXTENSIONS: &[&str] =
 /// `git.commit`/`git.pr_create`). Writes workspace-confined to
 /// `.auto/attachments/<session_id|"shared">/<sanitized-name>`, deduping on collision, and returns
 /// the workspace-relative path so a composer can inject `@{path}` into a prompt.
-fn attachment_save(workspace: &Path, tx: &mpsc::UnboundedSender<String>, id: Option<Value>, p: Value) {
+fn attachment_save(
+    workspace: &Path,
+    tx: &mpsc::UnboundedSender<String>,
+    id: Option<Value>,
+    p: Value,
+) {
     let Some(raw_name) = p.get("name").and_then(Value::as_str) else {
         return respond_err(tx, id, ERR_UNKNOWN, "name required");
     };
@@ -2311,7 +2587,9 @@ fn ws_path(workspace: &Path, p: &Value) -> Result<PathBuf, &'static str> {
     {
         return Err("path escapes workspace");
     }
-    let ws_real = workspace.canonicalize().map_err(|_| "workspace unavailable")?;
+    let ws_real = workspace
+        .canonicalize()
+        .map_err(|_| "workspace unavailable")?;
     let joined = ws_real.join(rp);
     // Canonicalize the deepest existing ancestor; anything below it is a new leaf.
     let mut probe = joined.clone();
@@ -2322,7 +2600,10 @@ fn ws_path(workspace: &Path, p: &Value) -> Result<PathBuf, &'static str> {
             Err(_) => match probe.file_name() {
                 Some(name) => {
                     tail.push(name.to_os_string());
-                    probe = probe.parent().map(Path::to_path_buf).ok_or("path escapes workspace")?;
+                    probe = probe
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .ok_or("path escapes workspace")?;
                 }
                 None => return Err("path escapes workspace"),
             },
@@ -2346,7 +2627,10 @@ fn symbols(workspace: &Path, prefix: &str, limit: usize) -> Vec<Value> {
         if out.len() >= limit {
             break;
         }
-        let ext = Path::new(&f).extension().and_then(|e| e.to_str()).unwrap_or("");
+        let ext = Path::new(&f)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
         if !matches!(
             ext,
             "py" | "rs" | "js" | "ts" | "tsx" | "go" | "java" | "rb" | "c" | "h" | "cpp" | "sh"
@@ -2395,16 +2679,18 @@ fn def_symbol(t: &str) -> Option<(&'static str, String)> {
         ("trait", r)
     } else if let Some(r) = t.strip_prefix("type ") {
         ("type", r)
-    } else if let Some(r) = t.strip_prefix("const ") {
-        ("const", r)
     } else {
-        return None;
+        ("const", t.strip_prefix("const ")?)
     };
     let name: String = rest
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
-    if name.is_empty() { None } else { Some((kind, name)) }
+    if name.is_empty() {
+        None
+    } else {
+        Some((kind, name))
+    }
 }
 
 /// Deterministic diagnostics: pyflakes for Python if installed; empty otherwise. Never a
@@ -2446,7 +2732,10 @@ mod tests {
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::write(ws.join("src/main.rs"), "x").unwrap();
         assert!(ws_path(ws, &json!({ "path": "src/main.rs" })).is_ok());
-        assert!(ws_path(ws, &json!({ "path": "src/new.rs" })).is_ok(), "new leaf under real dir");
+        assert!(
+            ws_path(ws, &json!({ "path": "src/new.rs" })).is_ok(),
+            "new leaf under real dir"
+        );
         assert!(ws_path(ws, &json!({ "path": "../etc/passwd" })).is_err());
         assert!(ws_path(ws, &json!({ "path": "/etc/passwd" })).is_err());
         assert!(ws_path(ws, &json!({ "path": "a/../../etc" })).is_err());
@@ -2474,7 +2763,11 @@ mod tests {
         std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         assert_eq!(git_branch(ws).as_deref(), Some("main"));
         // Detached HEAD (bare SHA) → None.
-        std::fs::write(ws.join(".git/HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        std::fs::write(
+            ws.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
         assert_eq!(git_branch(ws), None);
     }
 
@@ -2502,7 +2795,10 @@ mod tests {
         assert!(p.get("workspace").is_none());
         assert!(p.get("mode").is_none());
         // Runtime mode passes through as an opaque string (agentd validates it).
-        let p = create_params(&json!({ "profile": "codex", "mode": "auto_accept_edits" }), ws);
+        let p = create_params(
+            &json!({ "profile": "codex", "mode": "auto_accept_edits" }),
+            ws,
+        );
         assert_eq!(p["mode"], "auto_accept_edits");
         // Worktree isolation: serve names its own workspace as the repo.
         let p = create_params(&json!({ "profile": "codex", "isolation": "worktree" }), ws);
@@ -2579,7 +2875,9 @@ mod tests {
         let v = git_status(ws);
         let files = v["files"].as_array().unwrap();
         assert!(
-            files.iter().any(|f| f["path"] == "a.txt" && f["status"] == "M"),
+            files
+                .iter()
+                .any(|f| f["path"] == "a.txt" && f["status"] == "M"),
             "modified file present as M: {files:?}"
         );
         assert!(v["insertions"].as_u64().unwrap() >= 1);
@@ -2598,22 +2896,36 @@ mod tests {
         let v = git_status(&sub);
         let files = v["files"].as_array().unwrap();
         assert!(
-            files.iter().all(|f| !f["path"].as_str().unwrap().contains("a.txt")),
+            files
+                .iter()
+                .all(|f| !f["path"].as_str().unwrap().contains("a.txt")),
             "outer repo change leaked into sub-workspace status: {files:?}"
         );
         let (diff, _) = git_diff(&sub, None, false, None);
-        assert!(!diff.contains("TWO"), "outer repo diff leaked into sub-workspace");
+        assert!(
+            !diff.contains("TWO"),
+            "outer repo diff leaked into sub-workspace"
+        );
 
         // `range`: commit the pending change, then diff the committed range HEAD~1..HEAD by SHA
         // (SHAs pass the validator). The committed line change must show.
         assert!(git(&["add", "a.txt"]));
-        assert!(git(&["-c", "commit.gpgsign=false", "commit", "-qm", "second"]));
+        assert!(git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "second"
+        ]));
         let base = git_output(ws, &["rev-parse", "HEAD~1"]).unwrap();
         let head = git_output(ws, &["rev-parse", "HEAD"]).unwrap();
         let range = format!("{}..{}", base.trim(), head.trim());
         assert!(valid_diff_range(&range));
         let (rdiff, _) = git_diff(ws, None, false, Some(&range));
-        assert!(rdiff.contains("TWO"), "committed range diff shows the change: {rdiff:?}");
+        assert!(
+            rdiff.contains("TWO"),
+            "committed range diff shows the change: {rdiff:?}"
+        );
         // Nonexistent ref → git non-success → empty diff, never an error.
         let (empty, _) = git_diff(ws, None, false, Some("deadbeef..cafef00d"));
         assert!(empty.is_empty(), "nonexistent range yields empty diff");
@@ -2621,7 +2933,10 @@ mod tests {
         // `ignore_ws`: a whitespace-only change is visible by default but hidden with `-w`.
         std::fs::write(ws.join("a.txt"), "one \nTWO\nthree\n").unwrap();
         let (d_plain, _) = git_diff(ws, Some("a.txt"), false, None);
-        assert!(!d_plain.is_empty(), "whitespace-only change visible without -w");
+        assert!(
+            !d_plain.is_empty(),
+            "whitespace-only change visible without -w"
+        );
         let (d_w, _) = git_diff(ws, Some("a.txt"), true, None);
         assert!(d_w.is_empty(), "-w hides a whitespace-only change: {d_w:?}");
     }
@@ -2645,11 +2960,20 @@ mod tests {
     #[test]
     fn sanitize_title_cleans_reply() {
         // Quotes and trailing punctuation stripped; single-line; trimmed.
-        assert_eq!(sanitize_title("  \"Add retry logic to gateway.\"  "), "Add retry logic to gateway");
+        assert_eq!(
+            sanitize_title("  \"Add retry logic to gateway.\"  "),
+            "Add retry logic to gateway"
+        );
         // Preamble line ignored — first non-empty line wins (models sometimes prepend blanks).
-        assert_eq!(sanitize_title("\n\nFix the login redirect bug!"), "Fix the login redirect bug");
+        assert_eq!(
+            sanitize_title("\n\nFix the login redirect bug!"),
+            "Fix the login redirect bug"
+        );
         // Backtick/smart wrap and multi-line: only the first line is kept.
-        assert_eq!(sanitize_title("`Refactor parser`\nextra chatter"), "Refactor parser");
+        assert_eq!(
+            sanitize_title("`Refactor parser`\nextra chatter"),
+            "Refactor parser"
+        );
         // Empty / whitespace-only reply → empty (IDE falls back).
         assert_eq!(sanitize_title("   \n  "), "");
         // Over-long reply clipped to 60 chars, then trimmed.
@@ -2671,7 +2995,10 @@ mod tests {
             "fix: correct off-by-one"
         );
         // A single pair of wrapping quotes around the whole message is stripped.
-        assert_eq!(sanitize_commit_message("\"chore: bump deps\""), "chore: bump deps");
+        assert_eq!(
+            sanitize_commit_message("\"chore: bump deps\""),
+            "chore: bump deps"
+        );
         // Empty / whitespace-only reply → empty (IDE shows no suggestion).
         assert_eq!(sanitize_commit_message("  \n  "), "");
         // Over-long reply clipped to 500 chars.
@@ -2689,7 +3016,10 @@ mod tests {
 
     #[test]
     fn def_symbol_parses() {
-        assert_eq!(def_symbol("pub fn serve(x: u8)"), Some(("fn", "serve".into())));
+        assert_eq!(
+            def_symbol("pub fn serve(x: u8)"),
+            Some(("fn", "serve".into()))
+        );
         assert_eq!(def_symbol("def foo(a):"), Some(("fn", "foo".into())));
         assert_eq!(def_symbol("class Bar:"), Some(("class", "Bar".into())));
         assert_eq!(def_symbol("struct Baz {"), Some(("struct", "Baz".into())));
@@ -2708,7 +3038,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = auto_session::SessionStore::new(dir.path().join("s")).unwrap();
-        let session = store.create(None, ConfigVersionId(auto_events::Hash::ZERO)).unwrap();
+        let session = store
+            .create(None, ConfigVersionId(auto_events::Hash::ZERO))
+            .unwrap();
 
         let push_call = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
         let review = Ulid::from_string("01BX5ZZKBKACTAV9WEVGEMMVRZ").unwrap();
@@ -2725,20 +3057,28 @@ mod tests {
                 Event::EffectClassified {
                     call_id: push_call,
                     request: req,
-                    band: Band::StagedForReview { review_kind: ReviewKind::CommandCard },
+                    band: Band::StagedForReview {
+                        review_kind: ReviewKind::CommandCard,
+                    },
                 },
                 &EmitCtx::default(),
             )
             .unwrap();
         session
             .append(
-                Event::ReviewProposed { review_id: review, kind: EvReviewKind::GenericEffectCard },
+                Event::ReviewProposed {
+                    review_id: review,
+                    kind: EvReviewKind::GenericEffectCard,
+                },
                 &EmitCtx::default(),
             )
             .unwrap();
 
         let sr = staged_review(&session, push_call).expect("staged review found");
-        assert_eq!(sr.review_id, review, "review_id derived from the log, not the client");
+        assert_eq!(
+            sr.review_id, review,
+            "review_id derived from the log, not the client"
+        );
         assert_eq!(sr.program, "git");
         assert_eq!(sr.args, vec!["push", "origin", "main"]);
         // The derived command IS destructive, so maker==checker would be refused (VC-AC-7).
@@ -2768,7 +3108,10 @@ mod tests {
         );
         let resp = recv_json(&mut rx);
         let path = resp["result"]["path"].as_str().unwrap();
-        assert_eq!(path, ".auto/attachments/01ARZ3NDEKTSV4RRFFQ69G5FAV/shot.png");
+        assert_eq!(
+            path,
+            ".auto/attachments/01ARZ3NDEKTSV4RRFFQ69G5FAV/shot.png"
+        );
         assert_eq!(resp["result"]["bytes"], 8);
         let on_disk = std::fs::read(ws.join(path)).unwrap();
         assert_eq!(on_disk, b"pngbytes");
@@ -2780,7 +3123,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        attachment_save(ws, &tx, Some(json!(1)), json!({ "name": "a.txt", "data_base64": b64(b"hi") }));
+        attachment_save(
+            ws,
+            &tx,
+            Some(json!(1)),
+            json!({ "name": "a.txt", "data_base64": b64(b"hi") }),
+        );
         let resp = recv_json(&mut rx);
         assert_eq!(resp["result"]["path"], ".auto/attachments/shared/a.txt");
     }
@@ -2792,7 +3140,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        attachment_save(ws, &tx, Some(json!(1)), json!({ "name": "evil.sh", "data_base64": b64(b"#!/bin/sh") }));
+        attachment_save(
+            ws,
+            &tx,
+            Some(json!(1)),
+            json!({ "name": "evil.sh", "data_base64": b64(b"#!/bin/sh") }),
+        );
         let resp = recv_json(&mut rx);
         assert_eq!(resp["error"]["code"], ERR_UNKNOWN);
         assert!(!ws.join(".auto/attachments/shared/evil.sh").exists());
@@ -2827,7 +3180,10 @@ mod tests {
         let resp2 = recv_json(&mut rx2);
         assert_eq!(resp2["result"]["path"], ".auto/attachments/shared/evil.png");
         assert!(ws.join(".auto/attachments/shared/evil.png").exists());
-        assert!(!ws.join("etc").exists(), "no directory escaped the attachments scope");
+        assert!(
+            !ws.join("etc").exists(),
+            "no directory escaped the attachments scope"
+        );
     }
 
     // Collisions get t3code-style -1/-2 suffixes rather than clobbering the existing file.
@@ -2839,20 +3195,38 @@ mod tests {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         attachment_save(ws, &tx, Some(json!(1)), mk(b"one"));
-        assert_eq!(recv_json(&mut rx)["result"]["path"], ".auto/attachments/shared/dup.png");
+        assert_eq!(
+            recv_json(&mut rx)["result"]["path"],
+            ".auto/attachments/shared/dup.png"
+        );
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         attachment_save(ws, &tx, Some(json!(1)), mk(b"two"));
-        assert_eq!(recv_json(&mut rx)["result"]["path"], ".auto/attachments/shared/dup-1.png");
+        assert_eq!(
+            recv_json(&mut rx)["result"]["path"],
+            ".auto/attachments/shared/dup-1.png"
+        );
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         attachment_save(ws, &tx, Some(json!(1)), mk(b"three"));
-        assert_eq!(recv_json(&mut rx)["result"]["path"], ".auto/attachments/shared/dup-2.png");
+        assert_eq!(
+            recv_json(&mut rx)["result"]["path"],
+            ".auto/attachments/shared/dup-2.png"
+        );
 
         // All three files exist with their own distinct bytes — no clobber.
-        assert_eq!(std::fs::read(ws.join(".auto/attachments/shared/dup.png")).unwrap(), b"one");
-        assert_eq!(std::fs::read(ws.join(".auto/attachments/shared/dup-1.png")).unwrap(), b"two");
-        assert_eq!(std::fs::read(ws.join(".auto/attachments/shared/dup-2.png")).unwrap(), b"three");
+        assert_eq!(
+            std::fs::read(ws.join(".auto/attachments/shared/dup.png")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            std::fs::read(ws.join(".auto/attachments/shared/dup-1.png")).unwrap(),
+            b"two"
+        );
+        assert_eq!(
+            std::fs::read(ws.join(".auto/attachments/shared/dup-2.png")).unwrap(),
+            b"three"
+        );
     }
 
     // Beyond the 8 MiB cap, the decoded payload is refused (checked after decode, and also
@@ -2863,7 +3237,12 @@ mod tests {
         let ws = dir.path();
         let too_big = vec![0u8; ATTACHMENT_MAX_BYTES + 1];
         let (tx, mut rx) = mpsc::unbounded_channel();
-        attachment_save(ws, &tx, Some(json!(1)), json!({ "name": "big.png", "data_base64": b64(&too_big) }));
+        attachment_save(
+            ws,
+            &tx,
+            Some(json!(1)),
+            json!({ "name": "big.png", "data_base64": b64(&too_big) }),
+        );
         let resp = recv_json(&mut rx);
         assert_eq!(resp["error"]["code"], ERR_UNKNOWN);
         assert!(resp["error"]["message"].as_str().unwrap().contains("8 MiB"));
@@ -2872,7 +3251,12 @@ mod tests {
         // At exactly the cap, it's accepted.
         let at_cap = vec![1u8; ATTACHMENT_MAX_BYTES];
         let (tx, mut rx) = mpsc::unbounded_channel();
-        attachment_save(ws, &tx, Some(json!(1)), json!({ "name": "ok.png", "data_base64": b64(&at_cap) }));
+        attachment_save(
+            ws,
+            &tx,
+            Some(json!(1)),
+            json!({ "name": "ok.png", "data_base64": b64(&at_cap) }),
+        );
         let resp = recv_json(&mut rx);
         assert_eq!(resp["result"]["bytes"], ATTACHMENT_MAX_BYTES);
     }
@@ -2896,10 +3280,22 @@ mod tests {
 
     #[test]
     fn sanitize_attachment_segment_strips_separators_and_dot_prefix() {
-        assert_eq!(sanitize_attachment_segment("b.png").as_deref(), Some("b.png"));
-        assert_eq!(sanitize_attachment_segment("a/../b.png").as_deref(), Some("b.png"));
-        assert_eq!(sanitize_attachment_segment("a\\b.png").as_deref(), Some("b.png"));
-        assert_eq!(sanitize_attachment_segment(".bashrc").as_deref(), Some("bashrc"));
+        assert_eq!(
+            sanitize_attachment_segment("b.png").as_deref(),
+            Some("b.png")
+        );
+        assert_eq!(
+            sanitize_attachment_segment("a/../b.png").as_deref(),
+            Some("b.png")
+        );
+        assert_eq!(
+            sanitize_attachment_segment("a\\b.png").as_deref(),
+            Some("b.png")
+        );
+        assert_eq!(
+            sanitize_attachment_segment(".bashrc").as_deref(),
+            Some("bashrc")
+        );
         assert_eq!(sanitize_attachment_segment("..").as_deref(), None);
         assert_eq!(sanitize_attachment_segment("").as_deref(), None);
         assert_eq!(sanitize_attachment_segment("a/b/\0evil").as_deref(), None);
@@ -2914,12 +3310,22 @@ mod tests {
         std::fs::create_dir_all(ws.join(".auto")).unwrap();
         std::fs::set_permissions(ws.join(".auto"), std::fs::Permissions::from_mode(0o500)).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        attachment_save(ws, &tx, Some(json!(1)), json!({ "name": "a.png", "data_base64": b64(b"x") }));
+        attachment_save(
+            ws,
+            &tx,
+            Some(json!(1)),
+            json!({ "name": "a.png", "data_base64": b64(b"x") }),
+        );
         let resp = recv_json(&mut rx);
         // Restore write perms so tempdir cleanup can remove the tree.
         std::fs::set_permissions(ws.join(".auto"), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(resp["error"]["code"], ERR_UNKNOWN);
-        assert!(resp["error"]["message"].as_str().unwrap().contains("not writable"));
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not writable")
+        );
     }
 
     // ---- model.catalog (design wave-e/02) ----
@@ -2935,7 +3341,10 @@ mod tests {
         // Unknown id: no metadata field at all, honest source "static".
         let e = catalog_entry("totally-made-up-model-9000", None, &table);
         assert_eq!(e["id"], "totally-made-up-model-9000");
-        assert!(e.get("context_window").is_none(), "no guessed window for unknown id");
+        assert!(
+            e.get("context_window").is_none(),
+            "no guessed window for unknown id"
+        );
         assert!(e.get("input_price").is_none());
         assert_eq!(e["source"], "static");
 
@@ -2945,11 +3354,21 @@ mod tests {
         assert_eq!(e["source"], "static");
 
         // Live gateway metadata wins and is marked "gateway"; absent fields still omitted.
-        let gw = ModelMeta { context_window: Some(64000), input_price: Some(0.000003), output_price: None };
+        let gw = ModelMeta {
+            context_window: Some(64000),
+            input_price: Some(0.000003),
+            output_price: None,
+        };
         let e = catalog_entry("gpt-4o", Some(&gw), &table);
-        assert_eq!(e["context_window"], 64000, "gateway window overrides static");
+        assert_eq!(
+            e["context_window"], 64000,
+            "gateway window overrides static"
+        );
         assert_eq!(e["input_price"], 0.000003);
-        assert!(e.get("output_price").is_none(), "absent gateway field omitted");
+        assert!(
+            e.get("output_price").is_none(),
+            "absent gateway field omitted"
+        );
         assert_eq!(e["source"], "gateway");
 
         // A gateway entry with no usable fields falls through to static (still honest).
@@ -2976,9 +3395,13 @@ mod tests {
     fn init_repo() -> Option<tempfile::TempDir> {
         let dir = tempfile::tempdir().unwrap();
         let ok = std::process::Command::new("git")
-            .arg("-C").arg(dir.path()).args(["init", "-q"])
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
             .stdin(std::process::Stdio::null())
-            .status().map(|s| s.success()).unwrap_or(false);
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         ok.then_some(dir)
     }
 
@@ -2996,7 +3419,12 @@ mod tests {
         std::fs::write(ws.join("b.txt"), "beta\n").unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        git_commit(ws, &tx, Some(json!(1)), json!({ "message": "add a", "paths": ["a.txt"] }));
+        git_commit(
+            ws,
+            &tx,
+            Some(json!(1)),
+            json!({ "message": "add a", "paths": ["a.txt"] }),
+        );
         let resp = recv_json(&mut rx);
         let sha = resp["result"]["sha"].as_str().unwrap();
         assert!(!sha.is_empty(), "commit returns a sha: {resp}");
@@ -3004,7 +3432,10 @@ mod tests {
         // Only a.txt is committed; b.txt is still untracked.
         let tracked = git_output(ws, &["ls-files"]).unwrap();
         assert!(tracked.contains("a.txt"), "a.txt committed");
-        assert!(!tracked.contains("b.txt"), "b.txt NOT committed (path scoped): {tracked:?}");
+        assert!(
+            !tracked.contains("b.txt"),
+            "b.txt NOT committed (path scoped): {tracked:?}"
+        );
 
         // Identity: the repo has no *local* config. Deterministic on any machine WITHOUT mutating
         // process env (this crate is `-D unsafe-code`, so `env::set_var` is out) by branching on
@@ -3056,10 +3487,20 @@ mod tests {
 
         if let Some(repo) = init_repo() {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            git_commit(repo.path(), &tx, Some(json!(2)), json!({ "message": "   " }));
+            git_commit(
+                repo.path(),
+                &tx,
+                Some(json!(2)),
+                json!({ "message": "   " }),
+            );
             let e = recv_json(&mut rx);
             assert_eq!(e["error"]["code"], ERR_UNKNOWN);
-            assert!(e["error"]["message"].as_str().unwrap().contains("non-empty"));
+            assert!(
+                e["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("non-empty")
+            );
         }
     }
 
@@ -3075,10 +3516,18 @@ mod tests {
             Err((ERR_GH_ABSENT, "gh CLI not installed"))
         );
         // Empty title refused before the gh probe.
-        assert_eq!(pr_preflight(ws, "   ", "autocode-no-such-gh-xyz").unwrap_err().0, ERR_UNKNOWN);
+        assert_eq!(
+            pr_preflight(ws, "   ", "autocode-no-such-gh-xyz")
+                .unwrap_err()
+                .0,
+            ERR_UNKNOWN
+        );
         // Non-repo refused.
         let non = tempfile::tempdir().unwrap();
-        assert_eq!(pr_preflight(non.path(), "t", "gh").unwrap_err().0, ERR_UNKNOWN);
+        assert_eq!(
+            pr_preflight(non.path(), "t", "gh").unwrap_err().0,
+            ERR_UNKNOWN
+        );
         // gh_available is honest about a missing binary.
         assert!(!gh_available("autocode-no-such-gh-xyz"));
     }
@@ -3110,10 +3559,21 @@ mod tests {
         assert_eq!(got["comments_count"], 2);
 
         // Merged PR with no review decision / no comments: those fields are OMITTED, not faked.
-        let got = pr_status_from_gh(true, r#"{"state":"MERGED","number":9,"reviewDecision":""}"#, "").unwrap();
+        let got = pr_status_from_gh(
+            true,
+            r#"{"state":"MERGED","number":9,"reviewDecision":""}"#,
+            "",
+        )
+        .unwrap();
         assert_eq!(got["state"], "merged");
-        assert!(got.get("review_decision").is_none(), "empty review decision omitted");
-        assert!(got.get("comments_count").is_none(), "absent comments omitted");
+        assert!(
+            got.get("review_decision").is_none(),
+            "empty review decision omitted"
+        );
+        assert!(
+            got.get("comments_count").is_none(),
+            "absent comments omitted"
+        );
         assert!(got.get("url").is_none() && got.get("title").is_none());
 
         // A genuine gh failure (not the no-PR sentinel) propagates as an error.
@@ -3134,31 +3594,55 @@ mod tests {
         // Newest first: bob's 07-12 issue comment precedes alice's 07-10 review comment.
         assert_eq!(comments[0]["id"], 2);
         assert_eq!(comments[0]["author"], "bob");
-        assert!(comments[0].get("path").is_none(), "issue comment has no path");
-        assert!(comments[0].get("line").is_none(), "issue comment has no line");
+        assert!(
+            comments[0].get("path").is_none(),
+            "issue comment has no path"
+        );
+        assert!(
+            comments[0].get("line").is_none(),
+            "issue comment has no line"
+        );
         // Review comment keeps its file location.
         assert_eq!(comments[1]["id"], 1);
         assert_eq!(comments[1]["path"], "src/a.rs");
         assert_eq!(comments[1]["line"], 10);
         // resolved is never fabricated (REST doesn't provide it).
-        assert!(comments.iter().all(|c| c.get("resolved").is_none()), "resolved always omitted");
+        assert!(
+            comments.iter().all(|c| c.get("resolved").is_none()),
+            "resolved always omitted"
+        );
 
         // Cap: 150 review comments collapse to the 100 newest.
         let many: Vec<String> = (0..150)
             .map(|i| format!(r#"{{"id":{i},"user":{{"login":"u"}},"body":"x","created_at":"2026-01-01T00:00:{:02}Z"}}"#, i % 60))
             .collect();
         let big = format!("[{}]", many.join(","));
-        assert_eq!(parse_pr_comments(&big, "[]")["comments"].as_array().unwrap().len(), 100);
+        assert_eq!(
+            parse_pr_comments(&big, "[]")["comments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            100
+        );
 
         // Malformed JSON yields an empty list, never a panic.
-        assert_eq!(parse_pr_comments("not json", "[]")["comments"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            parse_pr_comments("not json", "[]")["comments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     // extract_html_url pulls the reply URL from a gh api response, honest None when absent.
     #[test]
     fn extract_html_url_reads_reply_url() {
         assert_eq!(
-            extract_html_url(r#"{"html_url":"https://github.com/o/r/pull/1#discussion_r99","id":99}"#).as_deref(),
+            extract_html_url(
+                r#"{"html_url":"https://github.com/o/r/pull/1#discussion_r99","id":99}"#
+            )
+            .as_deref(),
             Some("https://github.com/o/r/pull/1#discussion_r99")
         );
         assert!(extract_html_url(r#"{"id":99}"#).is_none());
@@ -3172,7 +3656,10 @@ mod tests {
     fn pr_reply_audit_line_appends() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
-        audit_repo_op(ws, json!({ "op": "pr_reply", "url": "https://github.com/o/r/pull/1#c99", "pr_number": 1 }));
+        audit_repo_op(
+            ws,
+            json!({ "op": "pr_reply", "url": "https://github.com/o/r/pull/1#c99", "pr_number": 1 }),
+        );
         let log = std::fs::read_to_string(ws.join(".auto/repo-ops.jsonl")).unwrap();
         let entry: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert_eq!(entry["actor"], "human:ide");
@@ -3191,7 +3678,12 @@ mod tests {
         pr_comments(ws, &tx, Some(json!(1)), json!({})); // no number
         assert_eq!(recv_json(&mut rx)["error"]["code"], ERR_UNKNOWN);
 
-        pr_comment_reply(ws, &tx, Some(json!(2)), json!({ "number": 5, "body": "  " })); // empty body
+        pr_comment_reply(
+            ws,
+            &tx,
+            Some(json!(2)),
+            json!({ "number": 5, "body": "  " }),
+        ); // empty body
         assert_eq!(recv_json(&mut rx)["error"]["code"], ERR_UNKNOWN);
 
         pr_comment_reply(ws, &tx, Some(json!(3)), json!({ "body": "hi" })); // no number
@@ -3216,9 +3708,18 @@ mod tests {
             match call {
                 0 => pr_status(ws, &tx, Some(json!(1)), json!({})),
                 1 => pr_comments(ws, &tx, Some(json!(1)), json!({ "number": 7 })),
-                _ => pr_comment_reply(ws, &tx, Some(json!(1)), json!({ "number": 7, "body": "hi" })),
+                _ => pr_comment_reply(
+                    ws,
+                    &tx,
+                    Some(json!(1)),
+                    json!({ "number": 7, "body": "hi" }),
+                ),
             }
-            assert_eq!(recv_json(&mut rx)["error"]["code"], ERR_GH_ABSENT, "{tag} gh-absent → -32095");
+            assert_eq!(
+                recv_json(&mut rx)["error"]["code"],
+                ERR_GH_ABSENT,
+                "{tag} gh-absent → -32095"
+            );
         }
     }
 
@@ -3249,20 +3750,36 @@ mod tests {
             "coding".to_string(),
         ];
         // alias → resolved concrete id that the gateway offers.
-        assert_eq!(resolve_valid_model(&cfg, "fast", &available).unwrap(), "fast");
-        assert_eq!(resolve_valid_model(&cfg, "local", &available).unwrap(), "qwen3.6-local");
+        assert_eq!(
+            resolve_valid_model(&cfg, "fast", &available).unwrap(),
+            "fast"
+        );
+        assert_eq!(
+            resolve_valid_model(&cfg, "local", &available).unwrap(),
+            "qwen3.6-local"
+        );
         // concrete id offered directly.
-        assert_eq!(resolve_valid_model(&cfg, "coding", &available).unwrap(), "coding");
+        assert_eq!(
+            resolve_valid_model(&cfg, "coding", &available).unwrap(),
+            "coding"
+        );
         // unknown → Err, and the message names the offending request (no silent default).
         let err = resolve_valid_model(&cfg, "gpt-9-imaginary", &available).unwrap_err();
-        assert!(err.contains("gpt-9-imaginary"), "structured refusal names the model: {err}");
+        assert!(
+            err.contains("gpt-9-imaginary"),
+            "structured refusal names the model: {err}"
+        );
     }
 
     // decide_model is ADVISORY: the two live failures that motivated it must both now proceed.
     #[test]
     fn decide_model_attempts_rather_than_refusing() {
         let cfg = Config::default();
-        let listed = vec!["fast".to_string(), "coding".to_string(), "local".to_string()];
+        let listed = vec![
+            "fast".to_string(),
+            "coding".to_string(),
+            "local".to_string(),
+        ];
 
         // Confirmed by the gateway → resolved id, no warning.
         let c = decide_model(&cfg, "coding", Ok(&listed));
@@ -3273,12 +3790,22 @@ mod tests {
         // aliases only). This killed the three free-laguna lanes at one task each.
         let pinned = "openrouter/poolside/laguna-m.1:free";
         let c = decide_model(&cfg, pinned, Ok(&listed));
-        assert_eq!(c.model, pinned, "must pass the request through unchanged, never substitute");
-        assert!(c.warning.is_some(), "unlisted id is attempted, but the doubt is recorded");
+        assert_eq!(
+            c.model, pinned,
+            "must pass the request through unchanged, never substitute"
+        );
+        assert!(
+            c.warning.is_some(),
+            "unlisted id is attempted, but the doubt is recorded"
+        );
 
         // FAILURE 2 — the list could not be fetched at all (transport blip on a healthy gateway).
         // This killed tasks in 0.3s and parked a lane for 30 minutes.
-        let c = decide_model(&cfg, "coding", Err("transport error: error sending request"));
+        let c = decide_model(
+            &cfg,
+            "coding",
+            Err("transport error: error sending request"),
+        );
         assert_eq!(c.model, "coding");
         assert!(c.warning.as_deref().unwrap().contains("could not reach"));
 
@@ -3289,7 +3816,10 @@ mod tests {
 
         // The half-1 guarantee still holds: no substitution in ANY branch.
         for avail in [Ok(&listed[..]), Ok(&[][..]), Err("boom")] {
-            assert_eq!(decide_model(&cfg, "gpt-9-imaginary", avail).model, "gpt-9-imaginary");
+            assert_eq!(
+                decide_model(&cfg, "gpt-9-imaginary", avail).model,
+                "gpt-9-imaginary"
+            );
         }
     }
 
@@ -3303,7 +3833,10 @@ mod tests {
         assert_eq!(r, RouteReason::Override);
 
         let (m, r) = pick_turn_model(None, Some("fast".into()), "coding".into());
-        assert_eq!(m, "fast", "sticky override inherited by a turn with no explicit model");
+        assert_eq!(
+            m, "fast",
+            "sticky override inherited by a turn with no explicit model"
+        );
         assert_eq!(r, RouteReason::Override);
 
         let (m, r) = pick_turn_model(None, None, "coding".into());
@@ -3317,7 +3850,10 @@ mod tests {
     #[tokio::test]
     async fn model_override_persists_across_turns() {
         let st = test_state();
-        assert!(st.model_override.lock().await.is_none(), "no override initially");
+        assert!(
+            st.model_override.lock().await.is_none(),
+            "no override initially"
+        );
         // session.model.set stores the resolved override (simulated post-validation).
         *st.model_override.lock().await = Some("fast".into());
         // Turn N+1 arrives with no explicit model → inherits the sticky override.

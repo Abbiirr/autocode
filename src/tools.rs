@@ -47,7 +47,11 @@ pub fn new_work() -> Work {
 const MAX_CACHED_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 fn cacheable(content: String) -> String {
-    if content.len() > MAX_CACHED_FILE_BYTES { String::new() } else { content }
+    if content.len() > MAX_CACHED_FILE_BYTES {
+        String::new()
+    } else {
+        content
+    }
 }
 
 // --------------------------------------------------------------------------------------
@@ -137,10 +141,9 @@ fn indent_delta(have: &str, want: &str) -> Option<IndentDelta> {
         Some(IndentDelta::Same)
     } else if let Some(extra) = hw.strip_prefix(ww) {
         Some(IndentDelta::Add(extra.to_string()))
-    } else if let Some(extra) = ww.strip_prefix(hw) {
-        Some(IndentDelta::Strip(extra.to_string()))
     } else {
-        None
+        ww.strip_prefix(hw)
+            .map(|extra| IndentDelta::Strip(extra.to_string()))
     }
 }
 
@@ -218,7 +221,12 @@ fn fuzzy_edit(disk: &str, old: &str, new: &str) -> Result<String, EditError> {
             if seg[i + l - 1].ends_with('\n') && !spliced.ends_with('\n') {
                 spliced.push('\n');
             }
-            Ok(format!("{}{}{}", &disk[..starts[i]], spliced, &disk[starts[i + l]..]))
+            Ok(format!(
+                "{}{}{}",
+                &disk[..starts[i]],
+                spliced,
+                &disk[starts[i + l]..]
+            ))
         }
         n => Err(EditError::Ambiguous(n)),
     }
@@ -300,7 +308,10 @@ pub fn detect_repeated_tool(name: &str, known: &[&str]) -> Option<(String, usize
     let parts = detect_concatenated_tools(name, known)?;
     let first = parts[0].as_str();
     // detect_concatenated_tools already guarantees ≥2 parts; homogeneous = all identical.
-    parts.iter().all(|p| p == first).then(|| (first.to_string(), parts.len()))
+    parts
+        .iter()
+        .all(|p| p == first)
+        .then(|| (first.to_string(), parts.len()))
 }
 
 /// If `name` partitions ENTIRELY into ≥2 known tool names (greedy longest-match), return that
@@ -337,7 +348,7 @@ pub fn split_concatenated_args(arguments: &str) -> Option<Vec<String>> {
     for item in serde_json::Deserializer::from_str(arguments).into_iter::<Value>() {
         match item {
             Ok(v) if !v.is_null() => parts.push(v.to_string()),
-            Ok(_) => {} // a bare `null` fragment is skipped, not fatal
+            Ok(_) => {}            // a bare `null` fragment is skipped, not fatal
             Err(_) => return None, // mid-stream or trailing-garbage parse failure → reject
         }
     }
@@ -627,10 +638,7 @@ impl Tool for ListFiles {
                     })
                     .unwrap_or_default();
                 let body = entries.join("\n");
-                Ok(ToolOutcome::text(
-                    format!("{} files", entries.len()),
-                    body,
-                ))
+                Ok(ToolOutcome::text(format!("{} files", entries.len()), body))
             }
             EffectOutcome::Denied { reason } => Err(ToolError::Denied(reason)),
             EffectOutcome::Staged { .. } => Ok(ToolOutcome::error("list staged (unexpected)")),
@@ -647,7 +655,11 @@ impl Tool for ListFiles {
 /// indices are 0-based half-open `[start, end)` into the line array — the caller builds the
 /// human header (totals + "next offset") from them. Pure over the content string, so directly
 /// unit-testable without a workspace or effect broker.
-pub fn render_line_window(content: &str, offset: usize, limit: Option<usize>) -> (usize, usize, String) {
+pub fn render_line_window(
+    content: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> (usize, usize, String) {
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
     let start = offset.saturating_sub(1).min(total);
@@ -714,7 +726,10 @@ impl Tool for ReadFile {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1) as usize;
-        let limit = args.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
         let req = request(
             EffectClass::FsRead,
             RiskTier::ReadOnly,
@@ -972,7 +987,9 @@ impl Tool for EditFile {
                     .map(|h| format!("\n{h}"))
                     .unwrap_or_default();
                 let fallback = whole_file_fallback_hint(self.bump_edit_failure(&abs));
-                return Ok(ToolOutcome::error(format!("edit rejected: {e}{hint}{fallback}")));
+                return Ok(ToolOutcome::error(format!(
+                    "edit rejected: {e}{hint}{fallback}"
+                )));
             }
             Err(e) => {
                 let fallback = whole_file_fallback_hint(self.bump_edit_failure(&abs));
@@ -989,7 +1006,11 @@ impl Tool for EditFile {
         write_req.params = json!({ "content": new_full });
         match ctx.emit_effect(write_req) {
             EffectOutcome::Executed { .. } => {
-                self.work.lock().unwrap().read_files.insert(abs, cacheable(new_full));
+                self.work
+                    .lock()
+                    .unwrap()
+                    .read_files
+                    .insert(abs, cacheable(new_full));
                 Ok(ToolOutcome::text(
                     format!("edited {path}"),
                     "applied 1 replacement".to_string(),
@@ -1288,7 +1309,10 @@ impl Tool for ProposePlan {
         match validate_plan(&args, prev) {
             Ok(plan) => {
                 let rev = plan.get("revision").and_then(Value::as_u64).unwrap_or(0);
-                let n = plan.get("steps").and_then(Value::as_array).map_or(0, |a| a.len());
+                let n = plan
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .map_or(0, |a| a.len());
                 self.work.lock().unwrap().last_plan_revision = Some(rev);
                 // The ack is intentionally terse — the rendered plan is the event, not this text.
                 Ok(ToolOutcome::text(
@@ -1360,10 +1384,13 @@ mod tests {
         // The observed small-model failure: argv sent as ONE string that looks like an array.
         // Silently dropping it runs the bare program (`python3` REPL → exit 0 = fake pass);
         // it must instead be refused with the exact right shape in the message.
-        let err = parse_command_args(&json!({ "args": "[-m, unittest, test_solution.py]" }))
-            .unwrap_err();
+        let err =
+            parse_command_args(&json!({ "args": "[-m, unittest, test_solution.py]" })).unwrap_err();
         assert!(err.contains("array of strings"), "{err}");
-        assert!(err.contains(r#""args":["-m","unittest","test_solution.py"]"#), "{err}");
+        assert!(
+            err.contains(r#""args":["-m","unittest","test_solution.py"]"#),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1475,7 +1502,9 @@ mod tests {
         // Missing / empty / oversized steps.
         assert!(validate_plan(&json!({ "revision": 1 }), None).is_err());
         assert!(validate_plan(&json!({ "revision": 1, "steps": [] }), None).is_err());
-        let many: Vec<Value> = (0..21).map(|i| json!({ "label": format!("s{i}") })).collect();
+        let many: Vec<Value> = (0..21)
+            .map(|i| json!({ "label": format!("s{i}") }))
+            .collect();
         assert!(validate_plan(&json!({ "revision": 1, "steps": many }), None).is_err());
         // Step without a label, empty label, >120-char label.
         assert!(validate_plan(&json!({ "revision": 1, "steps": [{}] }), None).is_err());
@@ -1484,7 +1513,11 @@ mod tests {
         );
         let long = "x".repeat(121);
         assert!(
-            validate_plan(&json!({ "revision": 1, "steps": [{ "label": long }] }), None).is_err()
+            validate_plan(
+                &json!({ "revision": 1, "steps": [{ "label": long }] }),
+                None
+            )
+            .is_err()
         );
         // State outside the closed todo|doing|done vocabulary.
         assert!(
@@ -1499,7 +1532,9 @@ mod tests {
     #[test]
     fn plan_boundary_sizes_accepted() {
         // Exactly 20 steps and a 120-char label are within bounds.
-        let mut steps: Vec<Value> = (0..19).map(|i| json!({ "label": format!("s{i}") })).collect();
+        let mut steps: Vec<Value> = (0..19)
+            .map(|i| json!({ "label": format!("s{i}") }))
+            .collect();
         steps.push(json!({ "label": "y".repeat(120), "state": "done" }));
         assert!(validate_plan(&json!({ "revision": 1, "steps": steps }), None).is_ok());
     }
@@ -1554,14 +1589,20 @@ mod tests {
         // risk a corrupt splice. (disk line 1 +4, line 2 +8 relative to the hunk.)
         let disk = "    a = 1\n        b = 2\n";
         let old = "a = 1\nb = 2";
-        assert_eq!(compile_edit(true, disk, old, "a = 1\nb = 3"), Err(EditError::NotFound));
+        assert_eq!(
+            compile_edit(true, disk, old, "a = 1\nb = 3"),
+            Err(EditError::NotFound)
+        );
     }
 
     #[test]
     fn edit_fuzzy_refuses_ambiguous_site() {
         // Two whitespace-equal candidate sites ⇒ ambiguous, never applied to a guessed one.
         let disk = "  v = 1\n\n    v = 1\n";
-        assert_eq!(compile_edit(true, disk, "v = 1", "v = 2"), Err(EditError::Ambiguous(2)));
+        assert_eq!(
+            compile_edit(true, disk, "v = 1", "v = 2"),
+            Err(EditError::Ambiguous(2))
+        );
     }
 
     #[test]
@@ -1596,7 +1637,10 @@ mod tests {
         assert!(hint.contains("    alpha = 1"), "{hint}");
         assert!(hint.contains("    beta_value = 2"), "{hint}");
         assert!(hint.contains("    gamma = 3"), "{hint}");
-        assert!(hint.contains("--- file content around line 3 ---"), "{hint}");
+        assert!(
+            hint.contains("--- file content around line 3 ---"),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -1680,7 +1724,11 @@ mod tests {
         );
         assert_eq!(
             detect_concatenated_tools("read_filegrepread_file", KNOWN),
-            Some(vec!["read_file".to_string(), "grep".to_string(), "read_file".to_string()])
+            Some(vec![
+                "read_file".to_string(),
+                "grep".to_string(),
+                "read_file".to_string()
+            ])
         );
         // Homogeneous self-repeats also partition (detect_repeated_tool is the narrow view).
         assert_eq!(
@@ -1691,7 +1739,10 @@ mod tests {
         assert_eq!(detect_concatenated_tools("read_file", KNOWN), None);
         // Residual characters no known tool accounts for → not recoverable.
         assert_eq!(detect_concatenated_tools("read_filexyz", KNOWN), None);
-        assert_eq!(detect_concatenated_tools("read_fileedit_filejunk", KNOWN), None);
+        assert_eq!(
+            detect_concatenated_tools("read_fileedit_filejunk", KNOWN),
+            None
+        );
         // detect_repeated_tool stays homogeneous-only (returns None for heterogeneous).
         assert_eq!(detect_repeated_tool("read_fileedit_file", KNOWN), None);
     }

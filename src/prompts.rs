@@ -53,6 +53,33 @@ You applied an edit but have not verified it. Run the project's ACTUAL test/chec
 run_command — not an arbitrary command like `ls` — and read the REAL exit code before you declare \
 the task done. Never claim tests pass without running them.";
 
+/// Injected after the same tool request is repeated without making progress. The next gateway
+/// request also omits tool schemas, making this an actual synthesis round rather than another
+/// suggestion that a small model can ignore.
+pub const SYNTHESIS_NUDGE: &str = "\
+The remaining model call is reserved for synthesis. Tool use is disabled for this round. \
+Use the successful tool results already present in the conversation and answer the user's exact \
+request now. Do not describe another action and do not emit a tool call.";
+
+/// Appended to `AUTOCODE_SYSTEM` by the interactive session only (`tui::run` →
+/// `Agent::augment_system`), so the benchmarked prompt text itself is untouched and `autocode run`
+/// / bench keep sending exactly the bytes they always sent.
+///
+/// It exists because `AUTOCODE_SYSTEM` step 1 mandates exploration ("inspect the repo with
+/// list_files / grep / read_file"), which a model obediently applies to a greeting — the
+/// "40,099 tokens for a hello" case in `docs/TUI-CONVERSATIONAL-TURNS.md`. The paired change is
+/// `Agent::set_chat_mode`, which stops the apply/verify gate from treating a no-edit answer as a
+/// fault; this text is the other half, telling the model it may answer without reaching for a tool.
+pub const CHAT_ADDENDUM: &str = "\
+This is an interactive session, so not every message is a coding task.
+
+When the user's message is conversational, or a question you can answer without changing the
+repository, answer it directly and concisely — no tool calls, no repo exploration. Ending such a
+turn with no edit and no command is the CORRECT outcome, not an unfinished task.
+
+When the user does give you a real coding task, everything above applies unchanged: plan, inspect
+before you edit, apply the change, and verify it by actually running the tests.";
+
 pub const BASELINE_SYSTEM: &str = "\
 You are a coding assistant working in a repository. You have one tool, `bash`, which runs a
 shell command in the repo and returns its exit code, stdout, and stderr. Use it to inspect

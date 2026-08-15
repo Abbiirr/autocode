@@ -13,14 +13,14 @@ path = "src/main.rs"
 # Kernel public surface only. NOTE: no `auto-core` here — VC-AC-1 (autocode has no
 # dependency path into the engine crate). autocode composes the kernel primitives itself.
 [dependencies]
-auto-events = { path = "../auto-harness/crates/auto-events" }
-auto-effect = { path = "../auto-harness/crates/auto-effect" }
-auto-session = { path = "../auto-harness/crates/auto-session" }
-auto-policy = { path = "../auto-harness/crates/auto-policy" }
-auto-context = { path = "../auto-harness/crates/auto-context" }
-auto-provider = { path = "../auto-harness/crates/auto-provider" }
-auto-tool = { path = "../auto-harness/crates/auto-tool" }
-auto-ext = { path = "../auto-harness/crates/auto-ext" }
+auto-events = { path = "../auto-core/crates/auto-events" }
+auto-effect = { path = "../auto-core/crates/auto-effect" }
+auto-session = { path = "../auto-core/crates/auto-session" }
+auto-policy = { path = "../auto-core/crates/auto-policy" }
+auto-context = { path = "../auto-core/crates/auto-context" }
+auto-provider = { path = "../auto-core/crates/auto-provider" }
+auto-tool = { path = "../auto-core/crates/auto-tool" }
+auto-ext = { path = "../auto-core/crates/auto-ext" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,7 +28,7 @@ schemars = "1"
 toml = "0.9"
 ulid = { version = "1", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "io-std"] }
-auto-mcp = { path = "../auto-harness/crates/auto-mcp" }
+auto-mcp = { path = "../auto-core/crates/auto-mcp" }
 futures = "0.3"
 anyhow = "1"
 async-trait = "0.1"
@@ -41,6 +41,11 @@ tokio-tungstenite = "0.29"
 # attachment.save (composer paste): decodes the client-supplied base64 payload before the
 # workspace-confined write.
 base64 = "0.22"
+# Interactive terminal UI (bare `autocode`). Versions match the kernel workspace pins so both
+# trees resolve the same crates; `event-stream` provides the async `EventStream` the turn loop
+# needs to stay responsive to a cancel keypress while tokens are streaming.
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
 
 [dev-dependencies]
 tempfile = "3"

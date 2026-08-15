@@ -67,6 +67,14 @@ fn help(skills: &[Skill]) -> String {
          /config               show resolved config + config_version\n\
          /plan <task>          read-only: produce a plan before editing\n\
          /review <target>      read-only: review code for bugs\n\
+         /agent <kind> <task> run a child-session subagent (TUI)\n\
+         /wake <delay> <task> run once when the TUI is idle\n\
+         /loop <delay> <task> repeat while the TUI stays open\n\
+         /tasks               list/cancel wake jobs (TUI)\n\
+         /stations            list TUI station mailboxes\n\
+         /send <name> <text>  message another TUI station\n\
+         /inbox               show durable station messages\n\
+         /computer            approve/deny/stop Windows control (TUI)\n\
          /<skill> <task>       run a skill (see /skills)\n\
          <task>                run the coding agent on a task\n\n\
          skills:\n",
