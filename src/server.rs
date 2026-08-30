@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use auto_events::event::{EffectId, ToolCallId};
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -1562,7 +1563,7 @@ fn approval_resolve(
     // that was never staged (poisoning the audit log), or (c) pair a destructive review_id
     // with a benign call_id — because the review_id and command both come from the effect
     // that call_id actually staged.
-    let call_id = ulid("call_id");
+    let call_id = ToolCallId(ulid("call_id"));
     let Some(staged) = staged_review(&session, call_id) else {
         return respond_err(tx, id, ERR_UNKNOWN, "no staged review for call_id");
     };
@@ -1578,7 +1579,7 @@ fn approval_resolve(
     match review::resolve(
         &session,
         staged.review_id,
-        call_id,
+        staged.effect_id,
         &staged.program,
         &staged.args,
         &maker,
@@ -2367,26 +2368,29 @@ fn open_session(workspace: &Path, id: Ulid) -> anyhow::Result<auto_session::Sess
 /// actually staged. Everything the approval endpoint trusts.
 struct StagedReview {
     review_id: Ulid,
+    /// The effect the review gates — the subject the `ApprovalDecision` attaches to.
+    effect_id: EffectId,
     program: String,
     args: Vec<String>,
 }
 
 /// Reconstruct the staged review for `call_id` from the hash-chained log. Requires that the
 /// effect was genuinely `StagedForReview` (a direct-safe or denied effect has no pending
-/// approval), and pairs it with the `ReviewProposed` the kernel emits immediately after — so
-/// the review_id is derived, not client-supplied. `None` ⇒ not a real pending review.
-fn staged_review(session: &auto_session::Session, call_id: Ulid) -> Option<StagedReview> {
+/// approval), and pairs it with the `ReviewProposed` naming that same `effect_id` — so the
+/// review_id and effect_id are derived, not client-supplied. `None` ⇒ not a real pending review.
+fn staged_review(session: &auto_session::Session, call_id: ToolCallId) -> Option<StagedReview> {
     use auto_effect::Band;
     use auto_events::event::Event;
     let events = session.read_all().ok()?;
-    let mut found: Option<(String, Vec<String>)> = None;
+    let mut found: Option<(EffectId, String, Vec<String>)> = None;
     for env in &events {
         match &env.kind {
             Event::EffectClassified {
-                call_id: cid,
+                effect_id,
+                tool_call_id,
                 request,
                 band,
-            } if *cid == call_id && matches!(band, Band::StagedForReview { .. }) => {
+            } if *tool_call_id == call_id && matches!(band, Band::StagedForReview { .. }) => {
                 let program = request
                     .params
                     .get("program")
@@ -2402,17 +2406,19 @@ fn staged_review(session: &auto_session::Session, call_id: Ulid) -> Option<Stage
                             .collect()
                     })
                     .unwrap_or_default();
-                found = Some((program, args));
+                found = Some((*effect_id, program, args));
             }
-            // The kernel emits ReviewProposed right after the staging EffectClassified; the
-            // first one seen after we have the command is this review.
-            // ponytail: relies on that emission adjacency (exec.rs stages them as a pair) —
-            // ReviewProposed carries no call_id of its own. A kernel spec-amend adding call_id
-            // to ReviewProposed would make this independent; not worth a kernel change for v0.
-            Event::ReviewProposed { review_id, .. } if found.is_some() => {
-                let (program, args) = found?;
+            // `ReviewProposed` names the effect it gates, so the review is joined to the
+            // staging `EffectClassified` by effect_id rather than by emission adjacency.
+            Event::ReviewProposed {
+                review_id,
+                effect_id,
+                ..
+            } if found.as_ref().is_some_and(|(eid, _, _)| eid == effect_id) => {
+                let (effect_id, program, args) = found?;
                 return Some(StagedReview {
                     review_id: *review_id,
+                    effect_id,
                     program,
                     args,
                 });
@@ -3034,7 +3040,7 @@ mod tests {
     fn staged_review_derives_from_log_not_client() {
         use auto_effect::{Band, EffectClass, EffectRequest, EffectTarget, ReviewKind, RiskTier};
         use auto_events::EmitCtx;
-        use auto_events::event::{ConfigVersionId, Event, ReviewKind as EvReviewKind};
+        use auto_events::event::{ConfigVersionId, EffectId, Event, ReviewKind as EvReviewKind};
 
         let dir = tempfile::tempdir().unwrap();
         let store = auto_session::SessionStore::new(dir.path().join("s")).unwrap();
@@ -3042,8 +3048,9 @@ mod tests {
             .create(None, ConfigVersionId(auto_events::Hash::ZERO))
             .unwrap();
 
-        let push_call = Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let push_call = ToolCallId(Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap());
         let review = Ulid::from_string("01BX5ZZKBKACTAV9WEVGEMMVRZ").unwrap();
+        let effect = EffectId(Ulid::from_string("01BX5ZZKBKACTAV9WEVGEMMVRY").unwrap());
         let req = EffectRequest {
             class: EffectClass::ProcessSpawn,
             tier: RiskTier::SystemMutate,
@@ -3055,7 +3062,8 @@ mod tests {
         session
             .append(
                 Event::EffectClassified {
-                    call_id: push_call,
+                    effect_id: effect,
+                    tool_call_id: push_call,
                     request: req,
                     band: Band::StagedForReview {
                         review_kind: ReviewKind::CommandCard,
@@ -3068,6 +3076,7 @@ mod tests {
             .append(
                 Event::ReviewProposed {
                     review_id: review,
+                    effect_id: effect,
                     kind: EvReviewKind::GenericEffectCard,
                 },
                 &EmitCtx::default(),
@@ -3085,7 +3094,7 @@ mod tests {
         assert!(crate::review::is_destructive(&sr.program, &sr.args));
 
         // A call_id that was never staged yields nothing — endpoint refuses (-32092).
-        assert!(staged_review(&session, Ulid::nil()).is_none());
+        assert!(staged_review(&session, ToolCallId(Ulid::nil())).is_none());
     }
 
     // ---- attachment.save (PATTERNS.md #26, t3code attachmentStore.ts/attachmentPaths.ts port) ----

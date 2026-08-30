@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use auto_events::EventEnvelope;
-use auto_events::event::Event as KEvent;
+use auto_events::event::{Event as KEvent, ToolCallId};
 use crossterm::event::{Event as CEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -30,7 +30,6 @@ use serde_json::Value;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::task::JoinHandle;
-use ulid::Ulid;
 
 use super::render::render;
 use super::state::{AppState, CommandSuggestion, Entry, Stage, fold};
@@ -168,7 +167,7 @@ impl SubagentTasks {
 }
 
 /// Honest per-tool stats the agent records, keyed by call_id.
-type ToolStats = Arc<Mutex<HashMap<Ulid, Value>>>;
+type ToolStats = Arc<Mutex<HashMap<ToolCallId, Value>>>;
 
 /// What a bare `autocode` was invoked with.
 pub struct Options {

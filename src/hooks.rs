@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use auto_effect::{EffectClass, EffectRequest, EffectTarget, RiskTier, request};
-use auto_events::event::{Band, Event};
+use auto_events::event::{Band, EffectId, Event, StepId, ToolCallId, ToolId};
 use auto_events::{EmitCtx, new_ulid};
 use auto_policy::sandbox::SandboxAdapter;
 use auto_policy::{ResolvedPolicy, classify};
@@ -61,14 +61,25 @@ pub fn fire(
         );
         req.params = json!({ "program": h.program, "args": h.args });
         let band = classify(&req, policy);
-        let call_id = new_ulid();
+        let tool_call_id = ToolCallId::new();
+        let ctx = EmitCtx::turn(turn_id);
+        let _ = session.append(
+            Event::ToolCall {
+                call_id: tool_call_id,
+                step_id: StepId::new(),
+                tool: ToolId(format!("hook:{event}")),
+                args_digest: auto_events::digest(&auto_events::jcs::canonicalize(&req.params)),
+            },
+            &ctx,
+        );
         let _ = session.append(
             Event::EffectClassified {
-                call_id,
+                effect_id: EffectId::new(),
+                tool_call_id,
                 request: req.clone(),
                 band: band.clone(),
             },
-            &EmitCtx::turn(turn_id),
+            &ctx,
         );
         if let Band::DirectSafe = band {
             let _ = crate::exec::execute_effect(&req, sandbox, workspace);
@@ -81,8 +92,8 @@ pub fn fire(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use auto_events::event::ConfigVersionId;
     use auto_events::Hash;
+    use auto_events::event::ConfigVersionId;
     use auto_policy::default_sandbox;
     use auto_session::SessionStore;
 
@@ -112,10 +123,18 @@ mod tests {
             Ulid::nil(),
         );
         assert_eq!(n, 1, "the session_start hook fired");
-        // It emitted an EffectClassified event onto the chain.
-        assert!(session.read_all().unwrap().iter().any(|e| matches!(
-            e.kind,
-            Event::EffectClassified { .. }
+        let events = session.read_all().unwrap();
+        let (effect_index, parent) = events
+            .iter()
+            .enumerate()
+            .find_map(|(index, envelope)| match &envelope.kind {
+                Event::EffectClassified { tool_call_id, .. } => Some((index, *tool_call_id)),
+                _ => None,
+            })
+            .expect("hook emitted an EffectClassified event");
+        assert!(events[..effect_index].iter().any(|envelope| matches!(
+            &envelope.kind,
+            Event::ToolCall { call_id, .. } if *call_id == parent
         )));
     }
 }

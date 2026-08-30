@@ -162,6 +162,7 @@ impl SandboxAdapter for WindowsProcessSandbox {
             fs_scoping: false,
             network_scoping: false,
             subprocess_isolation: false,
+            syscall_filter: false,
             reduced_guarantees: true,
         }
     }

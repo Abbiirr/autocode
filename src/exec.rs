@@ -13,7 +13,9 @@ use auto_effect::spec::any_covers;
 use auto_effect::{
     Band, DenyReason, EffectClass, EffectRequest, EffectSpec, EffectTarget, SecretHandle,
 };
-use auto_events::event::{ApproverId, ErrorScope, Event, ReviewKind, ReviewState};
+use auto_events::event::{
+    ApproverId, EffectId, ErrorScope, Event, ReviewKind, ReviewState, ToolCallId,
+};
 use auto_events::{EmitCtx, new_ulid};
 use auto_policy::classify;
 use auto_policy::sandbox::{SandboxAdapter, SandboxCommand, SandboxScope};
@@ -218,6 +220,9 @@ pub struct AutoCtx<'a> {
     pub workspace: &'a Path,
     pub declared: &'a [EffectSpec],
     pub turn_id: Ulid,
+    /// The tool call this context is serving. Every effect it emits records this as its
+    /// parent, so an effect can be traced back to the call that produced it.
+    pub tool_call_id: ToolCallId,
 }
 
 impl ToolCtx for AutoCtx<'_> {
@@ -240,11 +245,12 @@ impl ToolCtx for AutoCtx<'_> {
             };
         }
 
-        let call_id = new_ulid();
+        let effect_id = EffectId::new();
         let band = classify(&req, self.policy); // P2: the kernel policy crate decides.
         let _ = self.session.append(
             Event::EffectClassified {
-                call_id,
+                effect_id,
+                tool_call_id: self.tool_call_id,
                 request: req.clone(),
                 band: band.clone(),
             },
@@ -266,6 +272,7 @@ impl ToolCtx for AutoCtx<'_> {
                 let _ = self.session.append(
                     Event::ReviewProposed {
                         review_id,
+                        effect_id,
                         kind: ReviewKind::GenericEffectCard,
                     },
                     &ctx,

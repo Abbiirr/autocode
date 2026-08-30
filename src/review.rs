@@ -5,7 +5,9 @@
 //! invariant cannot be bypassed by a different call site.
 
 use auto_events::EmitCtx;
-use auto_events::event::{ApproverId, Decision, ErrorScope, Event, ReviewState};
+use auto_events::event::{
+    ApproverId, Decision, EffectId, ErrorScope, Event, ReviewId, ReviewState,
+};
 use auto_session::Session;
 use ulid::Ulid;
 
@@ -81,7 +83,7 @@ pub enum ResolveError {
 pub fn resolve(
     session: &Session,
     review_id: Ulid,
-    call_id: Ulid,
+    effect_id: EffectId,
     program: &str,
     args: &[String],
     maker: &ApproverId,
@@ -104,7 +106,8 @@ pub fn resolve(
     }
     let _ = session.append(
         Event::ApprovalDecision {
-            call_id,
+            review_id: ReviewId(review_id),
+            effect_id,
             decision: decision.clone(),
             approver: checker.clone(),
         },

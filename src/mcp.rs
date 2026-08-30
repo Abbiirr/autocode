@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use auto_events::event::{Event, ToolId, ToolOutcomeRef};
+use auto_events::event::{Event, StepId, ToolCallId, ToolId, ToolOutcomeRef};
 use auto_events::{EmitCtx, new_ulid};
 use auto_mcp::server::{JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION};
 use auto_policy::sandbox::SandboxAdapter;
@@ -169,10 +169,14 @@ impl McpServe {
             return (format!("unknown tool: {name}"), true);
         };
         let turn_id = new_ulid();
-        let call_id = new_ulid();
+        let call_id = ToolCallId::new();
+        // One externally-driven MCP call is its own step: there is no model round to group
+        // several calls under, so the step is minted here alongside the call.
+        let step_id = StepId::new();
         let _ = self.session.append(
             Event::ToolCall {
                 call_id,
+                step_id,
                 tool: ToolId(name.into()),
                 args_digest: auto_events::digest(&auto_events::jcs::canonicalize(&args)),
             },
@@ -187,6 +191,7 @@ impl McpServe {
             workspace: &self.workspace,
             declared: &declared,
             turn_id,
+            tool_call_id: call_id,
         };
         let (text, is_error) = match tool.call(args, &ctx).await {
             Ok(o) => {

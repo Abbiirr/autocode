@@ -13,7 +13,7 @@ use std::time::Instant;
 use auto_context::Assembler;
 use auto_events::event::{
     ChunkDelta, ContextPlan, Event, FinishReason, FragmentId, InputRef, ProviderId, RetryClass,
-    Role as EventRole, RouteReason, ToolId, ToolOutcomeRef, Usage,
+    Role as EventRole, RouteReason, StepId, ToolCallId, ToolId, ToolOutcomeRef, Usage,
 };
 use auto_events::{EmitCtx, Hash, new_ulid};
 use auto_policy::sandbox::SandboxAdapter;
@@ -447,7 +447,7 @@ pub struct Agent {
     /// exit_code / insertions-deletions), computed from real tool output. The kernel `ToolResult`
     /// event carries only a digest, so the serve bridge reads this side-map to enrich the wire
     /// `tool_result` payload the IDE renders (never fabricated — absent when not knowable).
-    tool_stats: Arc<Mutex<HashMap<Ulid, Value>>>,
+    tool_stats: Arc<Mutex<HashMap<ToolCallId, Value>>>,
     /// Stream planner turns via SSE and emit live `ModelChunk` text deltas. Off by default
     /// (bench wants the whole response + honest usage, not incremental rendering); the IDE
     /// serve path opts in with [`Agent::set_stream`].
@@ -668,7 +668,7 @@ impl Agent {
     /// exit_code?, insertions?, deletions?}`). The serve bridge clones this and, when it forwards a
     /// `tool_result` envelope, merges the matching entry into the wire payload so the IDE's
     /// per-tool cards can show real output sizes and edit diff-stats. Empty for a run with no tools.
-    pub fn tool_stats(&self) -> Arc<Mutex<HashMap<Ulid, Value>>> {
+    pub fn tool_stats(&self) -> Arc<Mutex<HashMap<ToolCallId, Value>>> {
         Arc::clone(&self.tool_stats)
     }
 
@@ -907,6 +907,9 @@ impl Agent {
             }
 
             let corr = new_ulid();
+            // One step = this model request plus the tool/effect work it causes, so the
+            // step identity is minted alongside the request correlation id.
+            let step_id = StepId::new();
             let _ = self.session.append(
                 Event::ModelRequest {
                     provider: ProviderId("gateway".into()),
@@ -1133,10 +1136,11 @@ impl Agent {
                     }
                     _ => {}
                 }
-                let call_id = new_ulid();
+                let call_id = ToolCallId::new();
                 let _ = self.session.append(
                     Event::ToolCall {
                         call_id,
+                        step_id,
                         tool: ToolId(tc.name.clone()),
                         args_digest: dig(&json!({ "args": tc.arguments })),
                     },
@@ -1156,7 +1160,7 @@ impl Agent {
                 // Snapshot the pre-edit content BEFORE dispatch so an honest diff-stat can be taken
                 // against the tool's post-write state (the tool updates the shared work set).
                 let before = self.edit_target_snapshot(&tc.name, &args);
-                let (mut text, is_error, outcome) = self.dispatch(tc, turn_id).await;
+                let (mut text, is_error, outcome) = self.dispatch(tc, turn_id, call_id).await;
                 // B4: fire the declared-but-previously-unfired post_tool_call hooks, and after
                 // a successful edit/write run a fast syntax check (Python to start — the
                 // dominant task language) and append the result so the model gets immediate
@@ -1411,6 +1415,7 @@ impl Agent {
         &self,
         tc: &GwToolCall,
         turn_id: Ulid,
+        call_id: ToolCallId,
     ) -> (String, bool, Option<ToolOutcome>) {
         let Some(tool) = self.tools.iter().find(|t| t.id().0 == tc.name).cloned() else {
             // Cluster 2 / B3 Fix 2+6: a concatenated batch reaches here because its arguments
@@ -1472,6 +1477,7 @@ impl Agent {
             workspace: &self.workspace,
             declared: &declared,
             turn_id,
+            tool_call_id: call_id,
         };
         match tool.call(args, &ctx).await {
             Ok(o) => {
@@ -1670,7 +1676,7 @@ fn dig(v: &Value) -> Hash {
 
 fn corr_ctx(turn_id: Ulid, correlation_id: Ulid) -> EmitCtx {
     EmitCtx {
-        turn_id: Some(turn_id),
+        turn_id: Some(auto_events::event::TurnId(turn_id)),
         causation_id: None,
         correlation_id: Some(correlation_id),
     }
@@ -2514,6 +2520,20 @@ mod tests {
             tokens_by_class: Default::default(),
             headroom: 0,
             cache_hit_estimate: 0.0,
+            meter_quality: Default::default(),
+            summary_provenance: vec![],
+            projection_revision: 0,
+            limits: Default::default(),
+            stable_prefix: Default::default(),
+            volatile_suffix: Default::default(),
+            cache_stable_prefix_tokens: Default::default(),
+            spilled: Default::default(),
+            tools_selected: Default::default(),
+            tools_omitted: Default::default(),
+            output_reserve: Default::default(),
+            request_estimate: Default::default(),
+            compaction: Default::default(),
+            provider_fragments: Default::default(),
         };
         let mut evicted_idx: HashSet<usize> = HashSet::new();
 

@@ -12,9 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use auto_events::EventEnvelope;
-use auto_events::event::{Band, ChunkDelta, EffectTarget, Event};
+use auto_events::event::{Band, ChunkDelta, EffectTarget, Event, ToolCallId};
 use serde_json::Value;
-use ulid::Ulid;
 
 /// What the harness is doing right now — drives the status line and the spinner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,7 +122,7 @@ pub struct AppState {
     pub tick: usize,
     /// call_id → index into `entries`, so a later `EffectClassified` / `ToolResult` lands on
     /// the tool line it belongs to rather than on the most recent one.
-    calls: HashMap<Ulid, usize>,
+    calls: HashMap<ToolCallId, usize>,
 }
 
 impl AppState {
@@ -160,7 +159,7 @@ impl AppState {
     /// Only fields the agent actually measured are rendered; an absent field prints nothing.
     /// The kernel's `ToolResult` carries a digest, not a payload, so these numbers come from
     /// the agent's side-map — the same source the IDE renders from.
-    pub fn annotate_tool(&mut self, call_id: Ulid, stats: &Value) {
+    pub fn annotate_tool(&mut self, call_id: ToolCallId, stats: &Value) {
         let Some(&idx) = self.calls.get(&call_id) else {
             return;
         };
@@ -241,13 +240,14 @@ pub fn fold(state: &mut AppState, env: &EventEnvelope) {
             state.stage = Stage::Tool;
         }
         Event::EffectClassified {
-            call_id,
+            tool_call_id,
             request,
             band,
+            ..
         } => {
             let label = target_label(&request.target, &state.workspace);
             let verdict = band_label(band);
-            if let Some(&idx) = state.calls.get(call_id)
+            if let Some(&idx) = state.calls.get(tool_call_id)
                 && let Some(Entry::Tool {
                     target, band: slot, ..
                 }) = state.entries.get_mut(idx)
@@ -297,6 +297,7 @@ pub fn fold(state: &mut AppState, env: &EventEnvelope) {
             state.flush();
             state.stage = Stage::Idle;
         }
+        // tolerate additive upstream variants
         _ => {}
     }
 }
@@ -347,11 +348,12 @@ fn human_bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use auto_events::event::{
-        DenyReason, EffectClass, EffectRequest, FinishReason, RiskTier, ToolId, ToolOutcomeRef,
-        Usage,
+        DenyReason, EffectClass, EffectId, EffectRequest, FinishReason, RiskTier, StepId, ToolId,
+        ToolOutcomeRef, Usage,
     };
     use auto_events::{EmitCtx, EventSink, Hash};
     use serde_json::json;
+    use ulid::Ulid;
 
     /// Build real envelopes through the kernel's own sink, so the reducer is exercised against
     /// the shapes the agent actually emits rather than hand-rolled structs that could drift.
@@ -388,9 +390,10 @@ mod tests {
         }
     }
 
-    fn call(id: Ulid, tool: &str) -> Event {
+    fn call(id: ToolCallId, tool: &str) -> Event {
         Event::ToolCall {
             call_id: id,
+            step_id: StepId(Ulid::nil()),
             tool: ToolId(tool.into()),
             args_digest: Hash::ZERO,
         }
@@ -416,7 +419,10 @@ mod tests {
         let mut s = AppState::default();
         fold_all(
             &mut s,
-            vec![chunk("let me look"), call(Ulid::nil(), "read_file")],
+            vec![
+                chunk("let me look"),
+                call(ToolCallId(Ulid::nil()), "read_file"),
+            ],
         );
         assert_eq!(s.entries.len(), 2);
         assert_eq!(s.entries[0], Entry::Assistant("let me look".into()));
@@ -426,7 +432,7 @@ mod tests {
     #[test]
     fn classify_and_result_land_on_their_own_call_not_the_latest() {
         // Two tools in flight: the second one's result must not mark the first one done.
-        let (a, b) = (Ulid::new(), Ulid::new());
+        let (a, b) = (ToolCallId::new(), ToolCallId::new());
         let mut s = AppState::new("m", "/ws");
         fold_all(
             &mut s,
@@ -434,7 +440,8 @@ mod tests {
                 call(a, "read_file"),
                 call(b, "edit_file"),
                 Event::EffectClassified {
-                    call_id: a,
+                    effect_id: EffectId::new(),
+                    tool_call_id: a,
                     request: EffectRequest {
                         class: EffectClass::FsRead,
                         tier: RiskTier::ReadOnly,
@@ -491,7 +498,7 @@ mod tests {
     fn tool_stats_render_only_fields_the_agent_actually_measured() {
         // The kernel ToolResult is digest-only; these numbers come from the agent's side-map.
         // A field the agent did not record must produce no text rather than a fabricated zero.
-        let id = Ulid::new();
+        let id = ToolCallId::new();
         let mut s = AppState::default();
         fold_all(&mut s, vec![call(id, "edit_file")]);
         s.annotate_tool(id, &json!({ "insertions": 12, "deletions": 3 }));
@@ -507,7 +514,7 @@ mod tests {
     #[test]
     fn annotating_an_unknown_call_is_a_no_op() {
         let mut s = AppState::default();
-        s.annotate_tool(Ulid::new(), &json!({ "bytes": 10 }));
+        s.annotate_tool(ToolCallId::new(), &json!({ "bytes": 10 }));
         assert!(s.entries.is_empty());
     }
 

@@ -77,7 +77,10 @@ fn vc_ac_7_destructive_cannot_be_self_approved() {
     let maker = ApproverId("agent:editor".into());
     let checker = ApproverId("agent:checker".into());
     let args: Vec<String> = vec!["push".into(), "origin".into(), "main".into()];
-    let (rid, cid) = (ulid::Ulid::nil(), ulid::Ulid::nil());
+    let (rid, cid) = (
+        ulid::Ulid::nil(),
+        auto_events::event::EffectId(ulid::Ulid::nil()),
+    );
 
     // Self-approval of a destructive command is refused.
     let denied = resolve(
